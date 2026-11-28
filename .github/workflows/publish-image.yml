@@ -159,8 +159,12 @@ jobs:
       - name: Publish arm64 manifest
         run: |
           set -euo pipefail
-          docker buildx imagetools create \
-            $(jq -r '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+          mapfile -t tags < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          args=()
+          for tag in "${tags[@]}"; do
+            args+=(-t "$tag")
+          done
+          docker buildx imagetools create "${args[@]}" \
             "${{ env.IMAGE_NAME }}@$(cat /tmp/digests/arm64/digest)"
 
   # The fleet's stacks are Ansible-managed files on disk. A GitHub-hosted
@@ -183,7 +187,7 @@ jobs:
         uses: tailscale/github-action@v4
         with:
           authkey: ${{ secrets.TS_AUTHKEY }}
-          hostname: gh-notify-agent-${{ github.run_id }}
+          hostname: gh-notify-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Install the gateway key and its pinned host key
         env:
@@ -200,7 +204,7 @@ jobs:
       - name: Ask the deploy gateway to deploy
         run: |
           set -euo pipefail
-          ssh -i "$HOME/.ssh/gateway" \
+          ssh -T -i "$HOME/.ssh/gateway" \
             -o IdentitiesOnly=yes -o BatchMode=yes \
             -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$HOME/.ssh/gateway_known_hosts" \

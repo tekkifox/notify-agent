@@ -1,0 +1,6 @@
+# GitHub hosts `ubuntu-26.04-arm`, but actionlint's bundled runner list can lag
+# a newly published image. Declaring it here keeps `actionlint` clean without
+# downgrading the build runner.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04-arm

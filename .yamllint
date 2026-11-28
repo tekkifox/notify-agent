@@ -1,0 +1,11 @@
+---
+# The workflow files are GitHub Actions YAML: long lines are normal, `on:` is a
+# key rather than a boolean value, and the document-start marker adds nothing.
+extends: default
+
+rules:
+  document-start: disable
+  line-length:
+    max: 120
+  truthy:
+    check-keys: false
