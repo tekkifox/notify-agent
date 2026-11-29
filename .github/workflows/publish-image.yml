@@ -56,7 +56,7 @@ jobs:
       - name: Run the shell suites
         run: |
           set -eu
-          for suite in tests/run-prompt-*.sh tests/notify-targets.sh; do
+          for suite in tests/run-prompt-*.sh tests/notify-targets.sh tests/deploy-gateway.sh; do
             echo "::group::${suite}"
             sh "$suite"
             echo "::endgroup::"
@@ -201,13 +201,46 @@ jobs:
           printf '%s\n' "$GATEWAY_HOST_KEY" > "$HOME/.ssh/gateway_known_hosts"
           chmod 0600 "$HOME/.ssh/gateway_known_hosts"
 
+      # The request is one non-interactive `ssh` with the fixed argv the
+      # gateway's `restrict,command=` line expects. The gateway refuses with
+      # exit 64, which is final; a transport failure is exit 255 and reaches
+      # the client before the wrapper runs, so the wrapper's own syslog stays
+      # empty. A freshly joined runner can be "connected" while its path to the
+      # gateway is still forming, and a gateway converge briefly closes sshd.
+      # Probe the socket the request needs first, retrying only the probe, so
+      # one gap is not a failed deploy and an unreachable gateway is reported
+      # as such instead of as a bare ssh exit 255.
       - name: Ask the deploy gateway to deploy
         run: |
           set -euo pipefail
+          gateway_host=deploy-gateway.tail81cbd2.ts.net
+          gateway=deploy-hop@$gateway_host
+          request="deploy photos photos-notify-agent"
+
+          reachable=0
+          for attempt in 1 2 3; do
+            if timeout 10 bash -c "exec 3<>/dev/tcp/$gateway_host/22" 2>/dev/null; then
+              reachable=1
+              break
+            fi
+            printf 'gateway %s did not answer on port 22 (attempt %d of 3)\n' \
+              "$gateway_host" "$attempt"
+            if (( attempt < 3 )); then
+              sleep "$((attempt * 5))"
+            fi
+          done
+          if (( reachable == 0 )); then
+            tailscale status || true
+            printf '%s\n' \
+              'error: the deploy gateway is not reachable on port 22 over the tailnet;' \
+              'the request was not sent and nothing was deployed' >&2
+            exit 1
+          fi
+
           ssh -T -i "$HOME/.ssh/gateway" \
             -o IdentitiesOnly=yes -o BatchMode=yes \
             -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$HOME/.ssh/gateway_known_hosts" \
             -o ConnectTimeout=30 \
-            deploy-hop@deploy-gateway.tail81cbd2.ts.net \
-            "deploy photos photos-notify-agent"
+            "$gateway" \
+            "$request"
