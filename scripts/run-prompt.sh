@@ -593,9 +593,9 @@ prefetch_query() {
     return $?
 }
 
-# Resolve the scope and fetch the rows. Return codes: 0 fetched, 2 skipped
-# because the target has no host scope, 1 failed. A failure is logged and never
-# fatal: the caller passes the original instruction through.
+# Resolve the run's hosts and fetch the rows. Return codes: 0 fetched, 2
+# skipped because the run has no configured host, 1 failed. A failure is logged
+# and never fatal: the caller passes the original instruction through.
 prefetch_host_stats() {
     case "$prefetch_window" in
         ''|*[!0-9]*|0)
@@ -605,16 +605,16 @@ prefetch_host_stats() {
     esac
     prefetch_check_timeout || return 1
 
-    host_count=$(printf '%s' "$target_host_scope_json" | jq 'length' 2>/dev/null) || host_count=0
+    host_count=$(printf '%s' "$run_host_scope_json" | jq 'length' 2>/dev/null) || host_count=0
     if [ "$host_count" -eq 0 ]; then
-        printf 'run-prompt: prefetch skipped: target has no host scope\n' >&2
+        printf 'run-prompt: prefetch skipped: no configured host in this run\n' >&2
         return 2
     fi
 
     # The query tool takes no bind parameters, so render the scope as SQL
     # literals. Only hostname-shaped entries are accepted, and the values are
     # lower-cased the same way the rest of the run normalises them.
-    host_list=$(printf '%s' "$target_host_scope_json" | jq -r '
+    host_list=$(printf '%s' "$run_host_scope_json" | jq -r '
         def valid_host:
             type == "string" and length > 0 and length <= 253
             and test("^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$");
@@ -836,22 +836,22 @@ ssh_prefetch_query() {
     printf '%s' "$data"
 }
 
-# Resolve the scope and run the probe. Return codes: 0 fetched, 2 skipped
-# because the target has no host scope, 1 failed. A failure is logged and never
-# fatal: the caller passes the original instruction through.
+# Resolve the run's hosts and run the probe. Return codes: 0 fetched, 2
+# skipped because the run has no configured host, 1 failed. A failure is logged
+# and never fatal: the caller passes the original instruction through.
 ssh_prefetch() {
     prefetch_check_timeout || return 1
 
-    host_count=$(printf '%s' "$target_host_scope_json" | jq 'length' 2>/dev/null) || host_count=0
+    host_count=$(printf '%s' "$run_host_scope_json" | jq 'length' 2>/dev/null) || host_count=0
     if [ "$host_count" -eq 0 ]; then
-        printf 'run-prompt: ssh prefetch skipped: target has no host scope\n' >&2
+        printf 'run-prompt: ssh prefetch skipped: no configured host in this run\n' >&2
         return 2
     fi
 
     # Normalise the scope the same way the probe and the statistics query do.
     # ssh_probe.py validates each entry; a malformed one becomes a failed
     # prefetch, never a reason to stop the run.
-    hosts=$(printf '%s' "$target_host_scope_json" | jq -c '
+    hosts=$(printf '%s' "$run_host_scope_json" | jq -c '
         map(ascii_downcase | gsub("\\.+$"; ""))
     ' 2>/dev/null) || hosts=
     if [ -z "$hosts" ]; then
@@ -1012,9 +1012,9 @@ fi
 # target name only, never by id.
 target_host_scope=
 target_host_scope_json='[]'
+target_known=0
 target_content_disabled=0
 target_runbooks_allowed=0
-target_all_hosts=0
 target_bookstack_url=
 target_bookstack_books=
 target_bookstack_token=
@@ -1069,6 +1069,9 @@ if [ -n "$target" ] && [ -n "${NOTIFY_TARGETS:-}" ]; then
         printf 'run-prompt: could not resolve host_scope for target "%s"\n' "$target" >&2
         exit 1
     }
+    target_known=$(printf '%s' "$targets_json" | jq -r --arg name "$target" '
+        if has($name) then "1" else "0" end
+    ' 2>/dev/null) || target_known=0
     bad_content_targets=$(printf '%s' "$targets_json" | jq -r '
         [ to_entries[]
           | select((.value | type) == "object")
@@ -1111,10 +1114,6 @@ if [ -n "$target" ] && [ -n "${NOTIFY_TARGETS:-}" ]; then
         printf 'run-prompt: could not resolve target "%s"\n' "$target" >&2
         exit 1
     }
-    target_all_hosts=$(printf '%s' "$targets_json" | jq -r --arg name "$target" '
-        if has($name) and (.[$name] | type) == "object" and (.[$name].all_hosts == true)
-        then "1" else "0" end
-    ' 2>/dev/null) || target_all_hosts=0
     # bookstack is optional per target. When present it must be an object with
     # an https URL and a non-empty comma-separated book list. Report bad
     # entries by target name only, never their ids or values.
@@ -1193,28 +1192,44 @@ if [ -n "$target" ] && [ -n "${NOTIFY_TARGETS:-}" ]; then
     fi
 fi
 
+# A target that does not declare a host_scope is not "no hosts". The CMS omits
+# the field deliberately to mean "report on all hosts", and an environment
+# target that omits it is likewise unscoped. Resolve the run's host universe
+# here so the prefetches, the chart scope and the known-host filter cannot read
+# an absent scope as "nothing". An explicit scope is used exactly as given and
+# is never widened. The universe is the CMS panel list (including an explicit
+# empty list, which permits nothing), then the SSH allowlist, then the ordered
+# known-host list, matching the order used elsewhere in the run.
+run_host_scope_json=$target_host_scope_json
+run_host_scope_count=$(printf '%s' "$run_host_scope_json" | jq 'length' 2>/dev/null) || run_host_scope_count=0
+if [ "$target_known" -eq 1 ] && [ "$run_host_scope_count" -eq 0 ]; then
+    if [ -n "${NOTIFY_ALLOWED_HOSTS+x}" ]; then
+        run_host_scope_json=$(printf '%s' "$NOTIFY_ALLOWED_HOSTS" | jq -c '
+            if type == "array"
+            then map(select(type == "string" and length > 0))
+            else [] end
+        ' 2>/dev/null) || run_host_scope_json='[]'
+    elif [ -n "${SSH_ALLOWED_HOSTS:-}" ]; then
+        run_host_scope_json=$(printf '%s' "$SSH_ALLOWED_HOSTS" | jq -Rc '
+            split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))
+        ' 2>/dev/null) || run_host_scope_json='[]'
+    else
+        run_host_scope_json=$(printf '%s' "${HOST_REPORT_HOSTS:-host1.example.com,host2.example.com,host3.example.com}" | jq -Rc '
+            split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))
+        ' 2>/dev/null) || run_host_scope_json='[]'
+    fi
+    # One entry per host, in the configured order.
+    run_host_scope_json=$(printf '%s' "$run_host_scope_json" | jq -c '
+        reduce .[] as $host ([]; if index($host) then . else . + [$host] end)
+    ' 2>/dev/null) || run_host_scope_json='[]'
+fi
+
 # Chart hosts are per host in the panel's hosts array. NOTIFY_CHARTS=1/0 is an
 # explicit test override; otherwise only hosts whose entry has charts: true are
 # charted, and a missing or non-boolean value means off. The host must also be
-# in this chat's scope.
-#
-# The chat scope is the target's host_scope. all_hosts means the run's host
-# universe (the CMS list, then the SSH allowlist, then the known-host list).
-chart_scope_json=$target_host_scope_json
-chart_scope_count=$(printf '%s' "$chart_scope_json" | jq 'length' 2>/dev/null) || chart_scope_count=0
-if [ "$chart_scope_count" -eq 0 ] && [ "$target_all_hosts" -eq 1 ]; then
-    if [ -n "${NOTIFY_ALLOWED_HOSTS:-}" ]; then
-        chart_scope_json=$NOTIFY_ALLOWED_HOSTS
-    elif [ -n "${SSH_ALLOWED_HOSTS:-}" ]; then
-        chart_scope_json=$(printf '%s' "$SSH_ALLOWED_HOSTS" | jq -R '
-            split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))
-        ' 2>/dev/null) || chart_scope_json='[]'
-    else
-        chart_scope_json=$(printf '%s' "${HOST_REPORT_HOSTS:-host1.example.com,host2.example.com,host3.example.com}" | jq -R '
-            split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))
-        ' 2>/dev/null) || chart_scope_json='[]'
-    fi
-fi
+# in the run's scope: the target's explicit host_scope, or every configured host
+# when it has none. The older `all_hosts: true` flag is subsumed by that rule.
+chart_scope_json=$run_host_scope_json
 
 charts_enabled=0
 case "${NOTIFY_CHARTS:-}" in
@@ -1245,8 +1260,9 @@ esac
 
 # The old host report always listed a configured set of hosts, even when one
 # sent no samples. Mirror that here: HOST_REPORT_HOSTS is the ordered known-host
-# list, filtered to the target's delivery scope when there is one. The agent
-# cannot read the environment, so the list is carried into the instruction.
+# list. An explicit host_scope narrows it; an absent one is "no narrowing", so
+# every configured report host stays on the list. The agent cannot read the
+# environment, so the list is carried into the instruction.
 host_report_hosts_raw=${HOST_REPORT_HOSTS:-host1.example.com,host2.example.com,host3.example.com}
 known_hosts_rendered=
 if command -v jq >/dev/null 2>&1; then

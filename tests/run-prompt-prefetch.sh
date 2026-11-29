@@ -578,11 +578,11 @@ run_case() {
 # Control instruction with no pre-fetch. Failure and skip cases must match it
 # byte for byte.
 run_case control automations
-run_case control-unscoped general
 
 # 1. A scoped target gets one aggregate row per in-scope host, the instruction
 #    tells the model not to call oracle_query, and the run summary records it.
-run_case scoped automations NOTIFY_PREFETCH=host_stats
+run_case scoped automations NOTIFY_PREFETCH=host_stats \
+    SSH_ALLOWED_HOSTS="host1.example.com,host2.example.com,host3.example.com"
 prompt=$(cat "$tmp/scoped" 2>/dev/null || true)
 err=$(cat "$tmp/scoped.stderr" 2>/dev/null || true)
 if [ "$rc" -ne 0 ]; then
@@ -655,25 +655,54 @@ else
     pass "a scoped target receives one aggregate row per host and no tool call"
 fi
 
-# 2. An unscoped target skips the pre-fetch with a log line and never queries
-#    every host.
-run_case unscoped general NOTIFY_PREFETCH=host_stats
+# 2. A target with no host_scope is "no narrowing", not "no hosts": it
+#    prefetches every configured host. The configured universe is the SSH
+#    allowlist when there is one (a CMS panel list is already resolved into the
+#    target by bot_config.py, and an explicit scope is never widened).
+run_case unscoped general NOTIFY_PREFETCH=host_stats \
+    SSH_ALLOWED_HOSTS="host1.example.com,host2.example.com,host3.example.com"
 prompt=$(cat "$tmp/unscoped" 2>/dev/null || true)
 err=$(cat "$tmp/unscoped.stderr" 2>/dev/null || true)
 if [ "$rc" -ne 0 ]; then
     no "unscoped: run-prompt.sh failed: $err"
-elif contains "$prompt" "## Host statistics for this run"; then
-    no "unscoped: instruction carried statistics"
-elif ! contains "$err" "run-prompt: prefetch skipped: target has no host scope"; then
-    no "unscoped: skip was not logged"
-elif ! contains "$err" "prefetch=skipped"; then
-    no "unscoped: run summary did not record prefetch=skipped"
-elif [ -s "$tmp/unscoped.sql" ]; then
-    no "unscoped: the pre-fetch queried despite having no scope"
-elif [ "$prompt" != "$(cat "$tmp/control-unscoped")" ]; then
-    no "unscoped: instruction changed"
+elif ! contains "$prompt" "## Host statistics for this run"; then
+    no "unscoped: instruction did not carry the statistics section"
+elif ! contains "$prompt" '"host_label":"host1.example.com"'; then
+    no "unscoped: instruction lost the first configured host"
+elif ! contains "$prompt" '"host_label":"host2.example.com"'; then
+    no "unscoped: instruction lost the second configured host"
+elif ! contains "$prompt" '"host_label":"host3.example.com"'; then
+    no "unscoped: instruction lost the third configured host"
+elif ! contains "$err" "run-prompt: prefetch: 3 host(s), window 70m"; then
+    no "unscoped: the pre-fetch did not cover all three configured hosts"
+elif ! contains "$err" "prefetch=ok"; then
+    no "unscoped: run summary did not record prefetch=ok"
+elif ! grep -q "host_label IN ('host1.example.com','host2.example.com','host3.example.com')" "$tmp/unscoped.sql" 2>/dev/null; then
+    no "unscoped: the query did not name every configured host"
+elif contains "$prompt" "The delivery scope for this run is"; then
+    no "unscoped: instruction invented a delivery scope"
 else
-    pass "an unscoped target skips the pre-fetch and queries nothing"
+    pass "a target with no host scope prefetches every configured host (3 named hosts)"
+fi
+
+# 2b. With no SSH allowlist, the ordered known-host list is the universe, so an
+#     env-configured deployment still prefetches the hosts it reports on.
+run_case unscoped_report general NOTIFY_PREFETCH=host_stats \
+    HOST_REPORT_HOSTS="report1.example.com,report2.example.com"
+prompt=$(cat "$tmp/unscoped_report" 2>/dev/null || true)
+err=$(cat "$tmp/unscoped_report.stderr" 2>/dev/null || true)
+if [ "$rc" -ne 0 ]; then
+    no "unscoped report: run-prompt.sh failed: $err"
+elif ! contains "$prompt" '"host_label":"report1.example.com"'; then
+    no "unscoped report: instruction lost the first known host"
+elif ! contains "$prompt" '"host_label":"report2.example.com"'; then
+    no "unscoped report: instruction lost the second known host"
+elif ! contains "$err" "run-prompt: prefetch: 2 host(s), window 70m"; then
+    no "unscoped report: the pre-fetch did not cover both known hosts"
+elif ! grep -q "host_label IN ('report1.example.com','report2.example.com')" "$tmp/unscoped_report.sql" 2>/dev/null; then
+    no "unscoped report: the query did not name the known-host list"
+else
+    pass "a target with no host scope falls back to the known-host list (2 named hosts)"
 fi
 
 # 3. A failing fetch logs one line, leaves the instruction byte-identical and
@@ -1006,28 +1035,36 @@ else
     pass "a failed SSH prefetch leaves the instruction on the tool"
 fi
 
-# 14. With no delivery scope the SSH prefetch skips, exactly like statistics.
+# 14. With no delivery scope the SSH prefetch probes every configured host,
+#     exactly like the statistics prefetch.
 run_case ssh-unscoped general NOTIFY_PREFETCH=ssh \
-    NOTIFY_SSH_MCP_SERVER="$tmp/mcp-ssh.py" SSH_LOG="$tmp/ssh-unscoped.ssh"
+    NOTIFY_SSH_MCP_SERVER="$tmp/mcp-ssh.py" SSH_LOG="$tmp/ssh-unscoped.ssh" \
+    SSH_ALLOWED_HOSTS="host1.example.com,host2.example.com,host3.example.com"
 prompt=$(cat "$tmp/ssh-unscoped" 2>/dev/null || true)
 err=$(cat "$tmp/ssh-unscoped.stderr" 2>/dev/null || true)
 if [ "$rc" -ne 0 ]; then
     no "ssh unscoped: run-prompt.sh failed: $err"
-elif contains "$prompt" "## SSH status for this run"; then
-    no "ssh unscoped: instruction carried SSH data"
-elif ! contains "$err" "run-prompt: ssh prefetch skipped: target has no host scope"; then
-    no "ssh unscoped: skip was not logged"
-elif [ -s "$tmp/ssh-unscoped.ssh" ]; then
-    no "ssh unscoped: the probe was called despite having no scope"
-elif [ "$prompt" != "$(cat "$tmp/control-unscoped")" ]; then
-    no "ssh unscoped: instruction changed"
+elif ! contains "$prompt" "## SSH status for this run"; then
+    no "ssh unscoped: instruction did not carry the SSH section"
+elif ! contains "$prompt" '"host":"host1.example.com"'; then
+    no "ssh unscoped: instruction lost the first configured host"
+elif ! contains "$prompt" '"host":"host2.example.com"'; then
+    no "ssh unscoped: instruction lost the second configured host"
+elif ! contains "$prompt" '"host":"host3.example.com"'; then
+    no "ssh unscoped: instruction lost the third configured host"
+elif ! contains "$err" "run-prompt: ssh prefetch: 3 host(s)"; then
+    no "ssh unscoped: the probe did not cover all three configured hosts"
+elif ! grep -Fq "host1.example.com,host2.example.com,host3.example.com" "$tmp/ssh-unscoped.ssh" 2>/dev/null; then
+    no "ssh unscoped: the probe did not receive the configured host list"
+elif contains "$prompt" "The delivery scope for this run is"; then
+    no "ssh unscoped: instruction invented a delivery scope"
 else
-    pass "an unscoped target skips the SSH prefetch and calls no probe"
+    pass "a target with no host scope probes every configured host (3 named hosts)"
 fi
 
 # 15. A CMS target with no host_scope resolves to every panel host, which feeds
 #     both prefetches and becomes the SSH allowlist.
-cms_doc='{"version":1,"targets":{"automations":{"channel_id":"555555555555555555"}},"sources":[],"hosts":[{"name":"host1.example.com","sshPort":2222},{"name":"host2.example.com","sshPort":2200}]}'
+cms_doc='{"version":1,"targets":{"automations":{"channel_id":"555555555555555555"},"admin-chat":{"channel_id":"777777777777777777","host_scope":["host2.example.com"]}},"sources":[],"hosts":[{"name":"host1.example.com","sshPort":2222},{"name":"host2.example.com","sshPort":2200}]}'
 printf '%s' "$cms_doc" > "$tmp/cms-body.json"
 rm -f "$tmp/cms-port"
 python3 "$tmp/cms.py" "$tmp/cms-body.json" "$tmp/cms-port" &
@@ -1067,6 +1104,28 @@ else
         no "CMS all hosts: the panel host list was not exported as the allowlist"
     else
         pass "an absent host_scope resolves to every CMS host for both prefetches"
+    fi
+
+    # 15a. The same document keeps an explicit scope to its own host: the
+    #      absent scope is not a licence to widen anyone else's.
+    run_case cms-scope admin-chat NOTIFY_PREFETCH=host_stats \
+        BOT_SETTINGS_URL="$cms_url" \
+        BOT_SETTINGS_API_KEY="cms-test-key" \
+        XDG_STATE_HOME="$tmp/state-cms-scope"
+    prompt=$(cat "$tmp/cms-scope" 2>/dev/null || true)
+    err=$(cat "$tmp/cms-scope.stderr" 2>/dev/null || true)
+    if [ "$rc" -ne 0 ]; then
+        no "CMS explicit scope: run-prompt.sh failed: $err"
+    elif ! grep -q "host_label IN ('host2.example.com')" "$tmp/cms-scope.sql" 2>/dev/null; then
+        no "CMS explicit scope: the statistics query was not limited to its host"
+    elif grep -q "host1.example.com" "$tmp/cms-scope.sql" 2>/dev/null; then
+        no "CMS explicit scope: the query was widened to another panel host"
+    elif ! contains "$err" "run-prompt: prefetch: 1 host(s), window 70m"; then
+        no "CMS explicit scope: the pre-fetch did not cover exactly one host"
+    elif contains "$prompt" '"host_label":"host1.example.com"'; then
+        no "CMS explicit scope: instruction carried a host outside the scope"
+    else
+        pass "an explicit host_scope still prefetches only its own host"
     fi
 fi
 
