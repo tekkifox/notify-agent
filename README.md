@@ -531,7 +531,10 @@ Before any connection is attempted, the tool applies two checks:
    argument can narrow that list, never widen it; it accepts an array, a
    comma-separated string or a JSON-encoded array string. A run scoped to
    `admin-chat` therefore cannot even receive a rossmoney result, even if the
-   model asks for one.
+   model asks for one. A target with no `host_scope` exports nothing here
+   (absent means "no narrowing"), so the global allowlist above is the whole
+   boundary; the prefetches pass their resolved host list explicitly instead of
+   narrowing the tool.
 
 Both refusals name the host and return `attempted: false`; the connector is
 never called. That is the defence-in-depth layer beneath the prompt.
@@ -815,9 +818,10 @@ and the message ends with `… truncated: N host line(s) not shown`.
 
 `mcp/host_report.py` is the pure reference formatter and is unit-tested. The
 prompt asks the model to render the same shape from one aggregate query, then
-append the SSH result per host. `run-prompt.sh` filters `HOST_REPORT_HOSTS` to
-the selected target's `host_scope` and carries the ordered list into the
-instruction, so a scoped run only sees its own hosts.
+append the SSH result per host. `run-prompt.sh` filters `HOST_REPORT_HOSTS` to the run's host scope
+(the target's explicit `host_scope`, or every configured host when it has none)
+and carries the ordered list into the instruction, so a scoped run only sees
+its own hosts and an unscoped run still sees the whole configured list.
 
 ### Host-statistics and SSH pre-fetch
 
@@ -830,12 +834,17 @@ the same way, so the digest needs no model turn for either. The `ssh_probe`
 tool stays available for ad-hoc runs.
 
 The pre-fetch is opt-in. Unset, or any value other than those modes, leaves the
-instruction exactly as before. The scope is the resolved target's `host_scope`:
-only those hosts are queried, and a target with no scope skips a mode with
-`run-prompt: prefetch skipped: target has no host scope` or
-`run-prompt: ssh prefetch skipped: target has no host scope` rather than
-querying every host. A CMS target with no `host_scope` resolves to every panel
-host first, so "report on all hosts" covers the whole fleet.
+instruction exactly as before. The scope is the run's host list: an explicit
+`host_scope` narrows it to those hosts, and a target with no `host_scope` means
+"no narrowing", not "no hosts". An absent scope covers every configured host;
+the configured set is the CMS `hosts` array, then `SSH_ALLOWED_HOSTS`, then
+`HOST_REPORT_HOSTS`, the same order the run uses elsewhere. That is the CMS
+contract: the panel omits `host_scope` deliberately to mean "report on all
+hosts", so the run must never read the absent field as "nothing to fetch". The
+same resolved set drives the statistics pre-fetch, the SSH pre-fetch, the chart
+scope and the known-host filter, and an explicit scope is never widened. A run
+with no configured host at all skips with
+`run-prompt: prefetch skipped: no configured host in this run`.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -1289,8 +1298,9 @@ Resolution works like this:
 - `run-prompt.sh` resolves the effective target's `host_scope` and adds a
   plain-words line to the instruction: the delivery scope for the run, and that
   nothing about any other host may appear in the message. It also filters
-  `HOST_REPORT_HOSTS` to that scope and lists the ordered known hosts for the
-  digest. `prompts/notify.md` turns that into a hard rule: filter `host_label`
+  `HOST_REPORT_HOSTS` to the run's scope (an explicit `host_scope`, or every
+  configured host when the target has none) and lists the ordered known hosts
+  for the digest. `prompts/notify.md` turns that into a hard rule: filter `host_label`
   to the scoped hosts, report only them, never mention another host even in
   passing, and say plainly when a scoped host has no data instead of falling
   back to another host's numbers. With no scope, the instruction keeps the
@@ -1358,7 +1368,9 @@ through; a malformed `tailnet` value drops only that target and keeps the
 entry's port.
 
 The `hosts` array is also the host list. A target that omits `host_scope` means
-"report on all hosts": it resolves to every usable `hosts` name, in panel order,
+"report on all hosts": the CMS emits the absent field deliberately (it stores no
+list rather than an empty one), and the agent treats that as "no narrowing", never
+as an empty scope. It resolves to every usable `hosts` name, in panel order,
 so the statistics prefetch, the delivery scope, the instruction's known-host
 filter, the chart scope and the SSH probe's run scope all cover the whole panel
 without a second list. A target may also set `all_hosts: true` for the same
@@ -1366,11 +1378,13 @@ run-scope meaning; an explicit `host_scope` still wins. An explicit empty
 list is still refused. When the document was fetched and validated, the panel
 names also become `NOTIFY_ALLOWED_HOSTS`, the probe's whole global allowlist;
 `SSH_ALLOWED_HOSTS` is then not required or consulted. That makes a CMS run
-configured in one place. The cache and environment fallbacks keep the old rule
-exactly: if the CMS is disabled, unreachable or invalid, the probe still uses
-`SSH_ALLOWED_HOSTS`, so an outage can never widen what it may dial. Nothing else
-moves: Composio credentials, author allowlists, state paths and model settings
-stay in `stack.env`.
+configured in one place. The cache and environment fallbacks keep the old
+allowlist rule exactly: if the CMS is disabled, unreachable or invalid, the
+probe still uses `SSH_ALLOWED_HOSTS`, so an outage can never widen what it may
+dial. An absent `host_scope` still means every configured host there too: the
+run uses `SSH_ALLOWED_HOSTS`, then `HOST_REPORT_HOSTS`, so a fallback run does
+not silently prefetch nothing. Nothing else moves: Composio credentials, author
+allowlists, state paths and model settings stay in `stack.env`.
 
 Resolution order, for every scheduled prompt and every inbound reply:
 
@@ -1885,7 +1899,7 @@ Verified while building this branch:
 - `tests/test_host_report.py` covers the old report shape: per-host field order including the CPU core count, the summary counts, known-host-first ordering then extras by name, zero-sample hosts, the stale boundary at exactly 20 minutes (fresh) and 21 minutes (stale), each sustained threshold at the boundary and one below (average CPU 60, average memory 85, latest disk 95, average load at twice the core count), the load rule on the average with a known count and never with a null one, a huge load peak with a modest average flagging nothing, the same absolute average being fine on a 4-core host, the absence of any CPU-peak or load-peak flag, the inline flag text and its order, the `[!]` marker, SSH success/failure/refusal handling, the not-configured line, and truncation dropping whole lines with the exact count. It also pins that the newer view columns (swap, memory amounts, process count, network, host count and update time) are carried on the summary for ad-hoc questions while the scheduled digest line stays percentage-only. It runs without a database.
 - `tests/run-prompt-preflight.sh` passes against a stub MCP server and the real `notify.sh` with a stubbed `curl`: a transient self-test failure is logged with its safe reason, retried once and the run continues to `opencode`; a persistent failure runs exactly two preflights, does not start `opencode`, and sends exactly one message to the configured target through `notify.sh`, with no statistics and no environment leak; host-like wallet filenames are masked so the target's `host_scope` guard still allows the failure message; and the healthy path keeps one handshake and one self-test.
 - `tests/run-prompt-scope.sh` passes against the fake `opencode`: a scoped target adds the scope line and exports `NOTIFY_HOST_SCOPE` as JSON; an unscoped target keeps its instruction plus the known-host line; an array scope lists both hosts; `allow_content: false` still exports only `NOTIFY_CONTENT_DISABLED` when no runbook grant is present; `allow_runbooks: true` with a `bookstack` object adds the runbook line and exports the grant plus that target's URL, books and resolved token pair; `admin-chat` exports the Vortex URL, its six books and the `vortex` credential while `automations` exports the operator URL, `runbooks` and the `operator` credential, and neither carries the other's; a grant without an instance, an instance without a grant, and a named suffix with no configured pair export nothing; a content-enabled target without the flag mentions no runbooks and clears inherited values; a malformed `bookstack` or token suffix fails before the agent runs; a global `BOOKSTACK_TOKEN_*` pair does not rescue an unconfigured suffix. The CMS case resolves `NOTIFY_HOST_PORTS` and `NOTIFY_HOST_TAILNET` from the panel `hosts` array, exports the panel hosts as `NOTIFY_ALLOWED_HOSTS`, resolves a target with no `host_scope` to every panel host in the instruction and `NOTIFY_HOST_SCOPE`, and a panel without hosts clears an inherited map of each; a cache fallback clears the CMS-derived allowlist and keeps the `SSH_ALLOWED_HOSTS` gate, while an unset URL keeps the environment maps verbatim. The MCP preflight cases still pass. The transcript cases assert the header (path, model, exact prompt), captured stdout and stderr, the exit/duration/send footer, `sent=yes` when the marker is touched, `sent=no` and the real exit code on failure, the 256 KiB cap, and that `NOTIFY_DEBUG_LLM=1` (and only then) adds `--print-logs --log-level debug`. The prompt-profile cases assert that the default run selects `notify` with `--agent notify`, `NOTIFY_PROMPT_MODE=free` selects `notify-free` via the runtime `default_agent` config without `--agent` (for free-model compatibility), and an unknown value fails before `opencode` starts.
-- `tests/run-prompt-prefetch.sh` passes against fake Oracle and SSH MCP servers and the fake `opencode`: a scoped target receives one aggregate row per in-scope host with `swap_avg`/`swap_peak`, `memory_total_bytes`, the latest `memory_used_bytes`, `process_count`, `network_rx_mb`, `network_tx_mb`, `host_count`, `updated_at` and `disk`, plus the latest `failed_logins` and `failed_login_users`, and the latest `ssh_logins`, `ssh_login_users`, `ssh_logins_today`, `ssh_login_users_today` and `ssh_logins_today_since`; the query takes each latest figure from the newest sample that carries a value, the instruction tells the model the data is complete, the query is restricted to the scope, and the run summary records `prefetch=ok`; an unscoped target skips with the log line, queries nothing and records `prefetch=skipped`; a failing fetch logs `run-prompt: prefetch failed:`, leaves the instruction byte-identical and still runs the agent; `ORA-00904` retries once without `cpu_cores`, logs the retry and keeps the digest; a view missing both `cpu_cores` and the newer columns still produces a payload after a second retry without them; an older sample carries null for every new figure instead of inventing one; an unset `NOTIFY_PREFETCH` changes nothing; the window override reaches the SQL and the instruction; a hung server is bounded by `NOTIFY_PREFETCH_TIMEOUT_SECONDS`; the parser passes an unexpected column through into the per-host object, so a new view column needs no parser change; a null sample newer than the latest good one does not hide the good counts or usernames for either login kind; and a window of all nulls stays null. The SSH mode supplies one probe result per in-scope host and removes the tool turn, the combined `host_stats,ssh` value supplies both sections, a failed or unscoped SSH prefetch leaves the instruction on the tool without failing the run, and a CMS target with no `host_scope` feeds both prefetches from the whole panel `hosts` list and exports it as the allowlist.
+- `tests/run-prompt-prefetch.sh` passes against fake Oracle and SSH MCP servers and the fake `opencode`: a scoped target receives one aggregate row per in-scope host with `swap_avg`/`swap_peak`, `memory_total_bytes`, the latest `memory_used_bytes`, `process_count`, `network_rx_mb`, `network_tx_mb`, `host_count`, `updated_at` and `disk`, plus the latest `failed_logins` and `failed_login_users`, and the latest `ssh_logins`, `ssh_login_users`, `ssh_logins_today`, `ssh_login_users_today` and `ssh_logins_today_since`; the query takes each latest figure from the newest sample that carries a value, the instruction tells the model the data is complete, the query is restricted to the scope, and the run summary records `prefetch=ok`; a target with no `host_scope` prefetches every configured host (asserting the count and each name) from `SSH_ALLOWED_HOSTS`, or from `HOST_REPORT_HOSTS` when there is no allowlist, and still records `prefetch=ok`; a failing fetch logs `run-prompt: prefetch failed:`, leaves the instruction byte-identical and still runs the agent; `ORA-00904` retries once without `cpu_cores`, logs the retry and keeps the digest; a view missing both `cpu_cores` and the newer columns still produces a payload after a second retry without them; an older sample carries null for every new figure instead of inventing one; an unset `NOTIFY_PREFETCH` changes nothing; the window override reaches the SQL and the instruction; a hung server is bounded by `NOTIFY_PREFETCH_TIMEOUT_SECONDS`; the parser passes an unexpected column through into the per-host object, so a new view column needs no parser change; a null sample newer than the latest good one does not hide the good counts or usernames for either login kind; and a window of all nulls stays null. The SSH mode supplies one probe result per in-scope host and removes the tool turn, the combined `host_stats,ssh` value supplies both sections, a failed or unscoped SSH prefetch leaves the instruction on the tool without failing the run, an unscoped SSH prefetch probes every configured host (count and names asserted), and a CMS target with no `host_scope` feeds both prefetches from the whole panel `hosts` list and exports it as the allowlist, while an explicit `host_scope` in the same document still prefetches only its own host.
 - `python3 -m py_compile` passes on `mcp/bookstack.py`, `mcp/ssh_probe.py`, `mcp/host_report.py`, `scripts/agent_capture.py`, `scripts/discord_inbound.py`, `tests/test_bookstack.py`, `tests/test_ssh_probe.py`, `tests/test_host_report.py`, `tests/test_notify_guard.py` and `tests/test_discord_inbound.py`; `sh -n` passes on `scripts/notify.sh`, `scripts/run-prompt.sh`, `tests/notify-targets.sh`, `tests/run-prompt-fallback.sh`, `tests/run-prompt-preflight.sh`, `tests/run-prompt-prefetch.sh` and `tests/run-prompt-scope.sh`.
 - `opencode.json` statically registers three MCP servers (`oracle`, `ssh` and `bookstack`), gives all three the same 60-second startup/execution budget, keeps the global denies on `oracle_query`, `oracle_search_content`, `ssh_probe`, `bookstack_search` and `bookstack_read`, and allows all five for `notify` and its `notify-free` variant, whose permission map is identical.
 - `tests/test_bookstack.py` makes real HTTP requests to loopback stubs (with a test-only opener that maps a fake `https://` host to each stub) and asserts what each stub received: search asks only the resolved book on the selected instance, a result whose `book.id` is outside the allowlist is dropped and never contributes to `count`, a page with `book_id: 99` is refused in both id and slug form without fetching its content, and a forbidden page, a missing page and an unknown slug return the identical `page is not available` message with no book or page name. It also covers default-deny: with `NOTIFY_RUNBOOKS_ALLOWED` missing, empty or any value other than `1`, both tools refuse with zero requests, even with a complete BookStack configuration; a grant without a URL, books or token pair refuses; a URL that is absent or not `https` fails configuration; there is no fallback to a global `BOOKSTACK_TOKEN_*` pair; the token appearing only in the `Authorization` header (never in a URL parameter) and never in output on a 401 or 500 whose body echoes it; redirect refusal; the allowlist/URL/timeout configuration errors; the startup exit path naming the variable without echoing the value; a startup without the grant serving without configuration; and a server that accepts a connection and never answers failing inside `BOOKSTACK_TIMEOUT_SECONDS`. The isolation tests run an `admin-chat` (Vortex) environment against a Vortex stub and an `automations` (operator) environment against an operator stub: each contacts only its own stub, the other stub receives zero requests, and the exported URLs and token pairs differ; each stub authenticates with its own credential. The allowlist tests also prove that a slug which does not exist on the instance is skipped, that a search with no resolvable book returns an empty result, and that a read is then refused, rather than failing the run.
