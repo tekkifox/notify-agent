@@ -1214,7 +1214,10 @@ if [ "$target_known" -eq 1 ] && [ "$run_host_scope_count" -eq 0 ]; then
             split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))
         ' 2>/dev/null) || run_host_scope_json='[]'
     else
-        run_host_scope_json=$(printf '%s' "${HOST_REPORT_HOSTS:-host1.example.com,host2.example.com,host3.example.com}" | jq -Rc '
+        # No configured host means nothing to prefetch. Do not fall back to the
+        # placeholder names used by the report template: those are not this
+        # deployment's hosts and probing them would dial a stranger's machine.
+        run_host_scope_json=$(printf '%s\n' "${HOST_REPORT_HOSTS:-}" | jq -Rc '
             split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))
         ' 2>/dev/null) || run_host_scope_json='[]'
     fi
