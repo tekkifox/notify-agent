@@ -443,9 +443,10 @@ accepted-login breakdown such as `media(71),root(10),ross(48)`, `keyhash` is a
 `images` is either `not-checked` or a count and the stale image names such as
 `2 gluetun storage-watchtower`. The probe parses that one line over the same
 authenticated session it already opened, after a short timeout (3 seconds)
-kept inside the host's probe budget. The agent can therefore produce its own
-08:00 SSH daily from `ssh_probe` alone, with no shell script reaching into the
-fleet.
+kept inside the host's probe budget. It takes the last complete status line in
+the output, so a trailing warning or logout notice does not discard a good
+line. The agent can therefore produce its own 08:00 SSH daily from
+`ssh_probe` alone, with no shell script reaching into the fleet.
 
 `failed_logins` is the first field as an integer. A missing or unparseable line
 leaves the status fields `null` with `failed_logins_reason` set to one of
@@ -470,6 +471,9 @@ a timeout (`SSH_TIMEOUT_SECONDS`, default 5) and the whole call has a deadline
 (`SSH_TOTAL_TIMEOUT_SECONDS`, default 20), so a list of dead hosts cannot stall
 a scheduled run. Hosts that would start after the deadline are returned as
 `timeout` with `attempted: false` and `not attempted: total time cap reached`.
+The per-host timeout is also a hard wall around the connector, so a name lookup
+or a wedged socket that ignores its own timeout cannot overrun the host's
+budget.
 
 A host's SSH port comes from `NOTIFY_HOST_PORTS`, a JSON object of
 `{"host": port}` that `run-prompt.sh` and `discord_inbound.py` export from the
