@@ -65,12 +65,6 @@ fi
 if [ -n "${CAPTURE_SCOPE:-}" ]; then
     printf '%s' "${NOTIFY_HOST_SCOPE-}" > "$CAPTURE_SCOPE"
 fi
-if [ -n "${CAPTURE_HOST_PORTS:-}" ]; then
-    printf '%s' "${NOTIFY_HOST_PORTS-}" > "$CAPTURE_HOST_PORTS"
-fi
-if [ -n "${CAPTURE_HOST_TAILNET:-}" ]; then
-    printf '%s' "${NOTIFY_HOST_TAILNET-}" > "$CAPTURE_HOST_TAILNET"
-fi
 if [ -n "${CAPTURE_ALLOWLIST:-}" ]; then
     printf '%s' "${NOTIFY_ALLOWED_HOSTS-}" > "$CAPTURE_ALLOWLIST"
 fi
@@ -210,8 +204,6 @@ capture() {
         CAPTURE_BOOKSTACK_BOOKS="$out.bookstack-books" \
         CAPTURE_BOOKSTACK_TOKEN_ID="$out.bookstack-token-id" \
         CAPTURE_BOOKSTACK_TOKEN_SECRET="$out.bookstack-token-secret" \
-        CAPTURE_HOST_PORTS="$out.host-ports" \
-        CAPTURE_HOST_TAILNET="$out.host-tailnet" \
         CAPTURE_ALLOWLIST="$out.allowlist" \
         "$@" >"$out.stdout" 2>"$out.stderr"
 }
@@ -228,8 +220,6 @@ Compose a status message.
 
 The target for this run is `general`. Send with:
 /app/scripts/notify.sh -t general -m "<message>"
-
-The known hosts for this run are `host1.example.com`, `host2.example.com`, `host3.example.com`. Include one line for each, in this order, even if it has no samples. Do not add a known host outside the permitted hosts.
 EOF
 )
 
@@ -861,16 +851,12 @@ else
         no "CMS source: instruction did not use the CMS host_scope"
     elif ! contains "$err" "config source=cms hosts=2 ssh_ports=2"; then
         no "CMS source: log did not name the CMS and host-port counts"
-    elif [ "$(cat "$tmp/cms.host-ports" 2>/dev/null)" != '{"cms.example":2222,"other.example":2200}' ]; then
-        no "CMS source: NOTIFY_HOST_PORTS was not exported from the panel"
-    elif [ "$(cat "$tmp/cms.host-tailnet" 2>/dev/null)" != '{"cms.example":"203.0.113.10"}' ]; then
-        no "CMS source: NOTIFY_HOST_TAILNET was not exported from the panel"
     elif [ "$(cat "$tmp/cms.allowlist" 2>/dev/null)" != '["cms.example","other.example"]' ]; then
         no "CMS source: NOTIFY_ALLOWED_HOSTS was not the panel host list"
     elif [ "$(stat -c '%a' "$tmp/state/notify-agent/bot-settings-cache.json" 2>/dev/null || stat -f '%Lp' "$tmp/state/notify-agent/bot-settings-cache.json" 2>/dev/null)" != "600" ]; then
         no "CMS source: cache file is not 0600"
     else
-        pass "run-prompt resolves targets, host ports and tailnets through the CMS and caches them"
+        pass "run-prompt resolves targets through the CMS and caches them"
     fi
 fi
 
@@ -909,7 +895,7 @@ else
     fi
 fi
 
-# 17c. A cache fallback keeps today's SSH_ALLOWED_HOSTS gate: the run must not
+# 17c. A cache fallback uses the cached CMS host list: the run must not
 #      export the stale CMS-derived allowlist, and a stale inherited value is
 #      cleared.
 if [ -n "$cms_pid" ]; then
@@ -935,14 +921,13 @@ elif ! contains "$err" "config source=cache"; then
     no "CMS cache: the cached document was not used"
 elif ! contains "$prompt" "The delivery scope for this run is \`cms.example\`, \`other.example\`."; then
     no "CMS cache: absent host_scope was not expanded from the cached hosts"
-elif [ -n "$(cat "$tmp/cms-cache.allowlist" 2>/dev/null)" ]; then
-    no "CMS cache: a CMS-derived or inherited allowlist leaked into the fallback run"
+elif [ "$(cat "$tmp/cms-cache.allowlist" 2>/dev/null)" != '["cms.example","other.example"]' ]; then
+    no "CMS cache: cached CMS allowlist was not exported"
 else
-    pass "a cache fallback keeps the SSH_ALLOWED_HOSTS gate and clears a stale allowlist"
+    pass "a cache fallback uses the cached CMS host list as the allowlist"
 fi
 
-# 18. A panel document without a hosts array clears an inherited map, so the
-#     global SSH_PORT governs instead of a stale value from another run.
+# 18. A panel document without a hosts array yields an empty allowlist.
 if [ -n "$cms_pid" ]; then
     kill "$cms_pid" 2>/dev/null || true
     cms_pid=
@@ -956,30 +941,23 @@ else
         BOT_SETTINGS_URL="$cms_url" \
         BOT_SETTINGS_API_KEY="cms-test-key" \
         XDG_STATE_HOME="$tmp/state-no-ports" \
-        NOTIFY_HOST_PORTS='{"stale.example":2222}' \
-        NOTIFY_HOST_TAILNET='{"stale.example":"203.0.113.99"}' \
         "$run_prompt" -t cms-target "Compose a status message." 2>/dev/null
     rc=$?
     set -e
     if [ "$rc" -ne 0 ]; then
         no "CMS no hosts: run-prompt.sh failed: $(cat "$tmp/cms-no-ports.stderr")"
-    elif [ -n "$(cat "$tmp/cms-no-ports.host-ports" 2>/dev/null)" ]; then
-        no "CMS no hosts: an inherited NOTIFY_HOST_PORTS leaked into the run"
-    elif [ -n "$(cat "$tmp/cms-no-ports.host-tailnet" 2>/dev/null)" ]; then
-        no "CMS no hosts: an inherited NOTIFY_HOST_TAILNET leaked into the run"
     elif ! contains "$(cat "$tmp/cms-no-ports.stderr")" "config source=cms hosts=0 ssh_ports=0"; then
         no "CMS no hosts: log did not report zero host ports"
+    elif [ "$(cat "$tmp/cms-no-ports.allowlist" 2>/dev/null)" != "[]" ]; then
+        no "CMS no hosts: allowlist was not empty"
     else
-        pass "a panel without hosts clears an inherited NOTIFY_HOST_PORTS and NOTIFY_HOST_TAILNET"
+        pass "a panel without hosts exports an empty allowlist"
     fi
 fi
 
-# 19. With BOT_SETTINGS_URL unset the resolver is not called at all: the
-#     environment is used exactly as before and no source line is logged.
+# 19. With BOT_SETTINGS_URL unset the resolver is not called at all.
 set +e
 capture "$tmp/url-unset" NOTIFY_TARGETS="$targets" \
-    NOTIFY_HOST_PORTS='{"host1.example.com":2222}' \
-    NOTIFY_HOST_TAILNET='{"host1.example.com":"203.0.113.10"}' \
     "$run_prompt" -t general "Compose a status message." 2>/dev/null
 rc=$?
 set -e
@@ -987,10 +965,6 @@ if [ "$rc" -ne 0 ]; then
     no "unset URL: run-prompt.sh failed: $(cat "$tmp/url-unset.stderr")"
 elif [ "$(cat "$tmp/url-unset")" != "$expected_unscoped" ]; then
     no "unset URL: instruction changed"
-elif [ "$(cat "$tmp/url-unset.host-ports" 2>/dev/null)" != '{"host1.example.com":2222}' ]; then
-    no "unset URL: inherited NOTIFY_HOST_PORTS was not preserved"
-elif [ "$(cat "$tmp/url-unset.host-tailnet" 2>/dev/null)" != '{"host1.example.com":"203.0.113.10"}' ]; then
-    no "unset URL: inherited NOTIFY_HOST_TAILNET was not preserved"
 elif [ -n "$(cat "$tmp/url-unset.allowlist" 2>/dev/null)" ]; then
     no "unset URL: NOTIFY_ALLOWED_HOSTS was exported without the CMS"
 elif contains "$(cat "$tmp/url-unset.stderr")" "config source="; then

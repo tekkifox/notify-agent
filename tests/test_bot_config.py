@@ -475,36 +475,26 @@ class ResolverTests(unittest.TestCase):
             "config source=cms hosts=12 ssh_ports=12",
         )
 
-    def test_host_ports_fall_back_to_the_environment(self) -> None:
-        inherited = '{"env.example.com":2200}'
-        inherited_tailnets = '{"env.example.com":"203.0.113.10"}'
+    def test_host_maps_are_not_read_from_the_environment(self) -> None:
         with StubServer(401, b"denied") as server:
-            resolution = self.resolve(
-                server.url,
-                NOTIFY_HOST_PORTS=inherited,
-                NOTIFY_HOST_TAILNET=inherited_tailnets,
-            )
+            resolution = self.resolve(server.url)
 
         self.assertEqual(resolution.source, "env")
-        self.assertEqual(resolution.host_ports_json, inherited)
-        self.assertEqual(resolution.host_tailnets_json, inherited_tailnets)
+        self.assertEqual(resolution.host_ports_json, "")
+        self.assertEqual(resolution.host_tailnets_json, "")
         self.assertEqual(
             resolution.log_line,
-            "config source=env hosts=1 ssh_ports=1 reason=cms 401",
+            "config source=env hosts=0 ssh_ports=0 reason=cms 401",
         )
 
-    def test_unset_url_keeps_the_environment_map_verbatim(self) -> None:
-        inherited = '{ "env.example.com" : 2200 }'
-        inherited_tailnets = '{ "env.example.com" : "203.0.113.10" }'
+    def test_unset_url_does_not_read_host_maps_from_environment(self) -> None:
         env = dict(self.env)
-        env["NOTIFY_HOST_PORTS"] = inherited
-        env["NOTIFY_HOST_TAILNET"] = inherited_tailnets
 
         resolution = bot_config.resolve(env)
 
         self.assertEqual(resolution.source, "env")
-        self.assertEqual(resolution.host_ports_json, inherited)
-        self.assertEqual(resolution.host_tailnets_json, inherited_tailnets)
+        self.assertEqual(resolution.host_ports_json, "")
+        self.assertEqual(resolution.host_tailnets_json, "")
         self.assertFalse(resolution.log_required)
 
     def test_non_array_hosts_falls_through_to_the_cache(self) -> None:
@@ -949,24 +939,14 @@ class InboundWiringTests(unittest.TestCase):
         )
         self.assertTrue(child_env["NOTIFY_INBOUND_SOURCES"])
         self.assertEqual(
-            json.loads(child_env["NOTIFY_HOST_PORTS"]),
-            {"host1.example.com": 2222, "host2.example.com": 2200},
-        )
-        self.assertEqual(
-            json.loads(child_env["NOTIFY_HOST_TAILNET"]),
-            {"host1.example.com": "203.0.113.10"},
-        )
-        self.assertEqual(
             json.loads(child_env["NOTIFY_ALLOWED_HOSTS"]),
             ["host1.example.com", "host2.example.com"],
         )
 
-    def test_agent_child_does_not_inherit_a_stale_host_port_map(self) -> None:
+    def test_agent_child_does_not_inherit_a_stale_tailnet_map(self) -> None:
         with StubServer(200, encode(document(hosts=None))) as server:
             env = dict(self.env)
             env["BOT_SETTINGS_URL"] = server.url
-            env["NOTIFY_HOST_PORTS"] = '{"stale.example":2222}'
-            env["NOTIFY_HOST_TAILNET"] = '{"stale.example":"203.0.113.99"}'
             config = discord_inbound.load_config(
                 discord_inbound.resolve_environment(env)
             )
@@ -978,35 +958,22 @@ class InboundWiringTests(unittest.TestCase):
             discord_inbound.run_agent(config, "instruction text")
 
         child_env = popen.call_args.kwargs["env"]
-        self.assertNotIn("NOTIFY_HOST_PORTS", child_env)
-        self.assertNotIn("NOTIFY_HOST_TAILNET", child_env)
         self.assertEqual(json.loads(child_env["NOTIFY_ALLOWED_HOSTS"]), [])
 
-    def test_resolved_environment_carries_the_cms_tailnet_map(self) -> None:
+    def test_resolved_environment_does_not_export_host_tailnet_env(self) -> None:
         with StubServer(200, encode(document())) as server:
             env = dict(self.env)
             env["BOT_SETTINGS_URL"] = server.url
-            env["NOTIFY_HOST_TAILNET"] = '{"stale.example":"203.0.113.99"}'
             resolved = discord_inbound.resolve_environment(env)
 
-        self.assertEqual(
-            json.loads(resolved["NOTIFY_HOST_PORTS"]),
-            {"host1.example.com": 2222, "host2.example.com": 2200},
-        )
-        self.assertEqual(
-            json.loads(resolved["NOTIFY_HOST_TAILNET"]),
-            {"host1.example.com": "203.0.113.10"},
-        )
 
-    def test_resolved_environment_clears_a_stale_tailnet_map(self) -> None:
+    def test_resolved_environment_clears_stale_allowlist_without_cms_hosts(self) -> None:
         with StubServer(200, encode(document(hosts=None))) as server:
             env = dict(self.env)
             env["BOT_SETTINGS_URL"] = server.url
-            env["NOTIFY_HOST_TAILNET"] = '{"stale.example":"203.0.113.99"}'
             env["NOTIFY_ALLOWED_HOSTS"] = '["stale.example"]'
             resolved = discord_inbound.resolve_environment(env)
 
-        self.assertNotIn("NOTIFY_HOST_TAILNET", resolved)
         self.assertEqual(json.loads(resolved["NOTIFY_ALLOWED_HOSTS"]), [])
 
     def test_resolved_environment_clears_a_stale_allowlist_on_fallback(self) -> None:

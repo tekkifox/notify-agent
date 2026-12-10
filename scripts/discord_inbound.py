@@ -272,8 +272,6 @@ class Config:
     # validated, instead of the stale environment copy.
     targets_json: str = ""
     sources_json: str = ""
-    host_ports_json: str = ""
-    host_tailnets_json: str = ""
     # JSON array of host names whose panel entry has charts: true.
     chart_hosts_json: str = ""
     # Set only when the CMS supplied the configuration: the panel's host names
@@ -953,8 +951,6 @@ def load_config(environ: Mapping[str, str]) -> Config:
         transient_retry_delay_seconds=transient_retry_delay,
         targets_json=env.get("NOTIFY_TARGETS") or "",
         sources_json=env.get("NOTIFY_INBOUND_SOURCES") or "",
-        host_ports_json=env.get("NOTIFY_HOST_PORTS") or "",
-        host_tailnets_json=env.get("NOTIFY_HOST_TAILNET") or "",
         chart_hosts_json=env.get("NOTIFY_CHART_HOSTS") or "",
         allowed_hosts_json=env.get("NOTIFY_ALLOWED_HOSTS") or "",
     )
@@ -966,12 +962,11 @@ def resolve_environment(environ: Mapping[str, str]) -> dict[str, str]:
     The resolved targets, sources and optional host maps are replaced.  Every
     other setting (Composio credentials, allowlist, state path) stays
     environment-only, so the panel changes where the configuration comes from
-    without becoming a second source of truth for secrets.  When the CMS
-    supplied the configuration its ``hosts`` names also become the probe
-    allowlist, so ``SSH_ALLOWED_HOSTS`` is not consulted; the cache and
-    environment fallbacks keep the old allowlist exactly.  The single source
-    line is logged once here; when ``BOT_SETTINGS_URL`` is unset the values are
-    byte-for-byte the environment's and nothing is logged.
+    without becoming a second source of truth for secrets.  When the CMS (or
+    its cache) supplied the configuration its ``hosts`` names also become the
+    probe allowlist.  The single source line is logged once here; when
+    ``BOT_SETTINGS_URL`` is unset the values are byte-for-byte the environment's
+    and nothing is logged.
     """
 
     resolution = bot_config.resolve(environ)
@@ -980,29 +975,16 @@ def resolve_environment(environ: Mapping[str, str]) -> dict[str, str]:
     env = dict(environ)
     env["NOTIFY_TARGETS"] = resolution.targets_json
     env["NOTIFY_INBOUND_SOURCES"] = resolution.sources_json
-    if resolution.host_ports_json:
-        env["NOTIFY_HOST_PORTS"] = resolution.host_ports_json
-    else:
-        # The panel (or the environment) supplied no per-host ports: leave the
-        # global SSH_PORT in charge and do not let a stale inherited map leak
-        # into the agent run.
-        env.pop("NOTIFY_HOST_PORTS", None)
-    # The tailnet map travels with the port map: a host that has one always has
-    # a port, and neither may leak into the run from an earlier source.
-    if resolution.host_tailnets_json:
-        env["NOTIFY_HOST_TAILNET"] = resolution.host_tailnets_json
-    else:
-        env.pop("NOTIFY_HOST_TAILNET", None)
+    # Tailnet targets come from the CMS hosts data (cache), not env.
     # The panel's per-host chart ticks travel with the host configuration. A
     # run without the panel must not inherit a stale list.
     if resolution.chart_hosts_json:
         env["NOTIFY_CHART_HOSTS"] = resolution.chart_hosts_json
     else:
         env.pop("NOTIFY_CHART_HOSTS", None)
-    # The CMS host list replaces SSH_ALLOWED_HOSTS only when the CMS itself
-    # supplied the document. A cache or environment fallback must not inherit
-    # a wider list from an earlier render.
-    if resolution.source == "cms" and resolution.hosts_json:
+    # The CMS hosts list (including a cached CMS document) is the allowlist.
+    # There is no manual allowlist fallback.
+    if resolution.source in ("cms", "cache") and resolution.hosts_json:
         env["NOTIFY_ALLOWED_HOSTS"] = resolution.hosts_json
     else:
         env.pop("NOTIFY_ALLOWED_HOSTS", None)
@@ -1796,11 +1778,8 @@ def chart_scope_hosts(config: Config, chosen: InboundSource) -> list[str]:
                 value for value in values if isinstance(value, str) and value.strip()
             ]
         return []
-    # Without a CMS document the SSH allowlist is the run's fleet scope.
-    allowed = (os.environ.get("SSH_ALLOWED_HOSTS") or "").strip()
-    if not allowed:
-        return []
-    return [part.strip() for part in allowed.split(",") if part.strip()]
+    # No CMS host list means no configured chart hosts.
+    return []
 
 
 def _chart_reason(output: bytes) -> str:
@@ -2045,18 +2024,8 @@ def _agent_environment(
         environment["NOTIFY_INBOUND_SOURCES"] = config.sources_json
     else:
         environment.pop("NOTIFY_INBOUND_SOURCES", None)
-    # Per-host SSH ports are optional and must not leak an inherited map from
-    # another run. Absent means ssh_probe.py uses the global SSH_PORT.
-    environment.pop("NOTIFY_HOST_PORTS", None)
-    if config.host_ports_json:
-        environment["NOTIFY_HOST_PORTS"] = config.host_ports_json
-    # The tailnet map is optional for the same reason and travels with the
-    # port map, so an inherited value never survives a run that has none.
-    environment.pop("NOTIFY_HOST_TAILNET", None)
-    if config.host_tailnets_json:
-        environment["NOTIFY_HOST_TAILNET"] = config.host_tailnets_json
-    # The CMS host list is the SSH allowlist for this run. Absent means the
-    # cache/environment fallback and the old SSH_ALLOWED_HOSTS gate.
+    # Per-host ports and tailnet targets come from the CMS hosts data (cache).
+    # The CMS host list is the SSH allowlist for this run.
     environment.pop("NOTIFY_ALLOWED_HOSTS", None)
     if config.allowed_hosts_json:
         environment["NOTIFY_ALLOWED_HOSTS"] = config.allowed_hosts_json

@@ -258,53 +258,56 @@ class HostPortTests(unittest.TestCase):
             ["not_allowed", "out_of_scope"],
         )
 
-    def test_load_settings_reads_and_normalises_the_map(self) -> None:
-        with tempfile.NamedTemporaryFile() as key:
-            env = {
-                "SSH_USER": "agent",
-                "SSH_KEY_PATH": key.name,
-                "SSH_PORT": "2022",
-                "NOTIFY_HOST_PORTS": (
-                    '{"HOST1.Example.COM.":2222,"host2.example.com":2200}'
-                ),
-            }
-            with mock.patch.dict(os.environ, env, clear=True):
-                settings = ssh_probe.load_settings()
+    def test_load_settings_reads_ports_from_cms_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as state:
+            cache_dir = pathlib.Path(state) / "notify-agent"
+            cache_dir.mkdir(parents=True)
+            (cache_dir / "bot-settings-cache.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "targets": {},
+                        "sources": [],
+                        "hosts": [
+                            {"name": "HOST1.Example.COM.", "sshPort": 2222},
+                            {"name": "host2.example.com", "sshPort": 2200},
+                        ],
+                    }
+                )
+            )
+            with tempfile.NamedTemporaryFile() as key:
+                env = {
+                    "SSH_USER": "agent",
+                    "SSH_KEY_PATH": key.name,
+                    "SSH_PORT": "2022",
+                    "XDG_STATE_HOME": state,
+                }
+                with mock.patch.dict(os.environ, env, clear=True):
+                    settings = ssh_probe.load_settings()
         self.assertEqual(settings.port, 2022)
         self.assertEqual(
             settings.host_ports,
             (("host1.example.com", 2222), ("host2.example.com", 2200)),
         )
 
-    def test_malformed_map_fails_configuration_naming_the_variable(self) -> None:
-        cases = (
-            "not json",
-            "[]",
-            '"host1.example.com"',
-            '{"host1.example.com":"22"}',
-            '{"host1.example.com":0}',
-            '{"host1.example.com":65536}',
-            '{"host1.example.com":true}',
-            '{"host1.example.com":22.5}',
-            '{"host1.example.com":null}',
-            '{"bad host":22}',
-            '{"host1.example.com":22,"bad host":2222}',
-        )
+    def test_malformed_or_missing_cache_yields_no_host_ports(self) -> None:
+        cases = (None, b"not json", b"[]", b'{"hosts":"bad"}')
         with tempfile.NamedTemporaryFile() as key:
             for raw in cases:
                 with self.subTest(raw=raw):
-                    env = {
-                        "SSH_USER": "agent",
-                        "SSH_KEY_PATH": key.name,
-                        "NOTIFY_HOST_PORTS": raw,
-                    }
-                    with mock.patch.dict(os.environ, env, clear=True):
-                        with self.assertRaises(ssh_probe.ConfigError) as raised:
-                            ssh_probe.load_settings()
-                    message = str(raised.exception)
-                    self.assertIn("NOTIFY_HOST_PORTS", message)
-                    self.assertNotIn("bad host", message)
-                    self.assertNotIn(raw, message)
+                    with tempfile.TemporaryDirectory() as state:
+                        if raw is not None:
+                            cache_dir = pathlib.Path(state) / "notify-agent"
+                            cache_dir.mkdir(parents=True)
+                            (cache_dir / "bot-settings-cache.json").write_bytes(raw)
+                        env = {
+                            "SSH_USER": "agent",
+                            "SSH_KEY_PATH": key.name,
+                            "XDG_STATE_HOME": state,
+                        }
+                        with mock.patch.dict(os.environ, env, clear=True):
+                            settings = ssh_probe.load_settings()
+                    self.assertEqual(settings.host_ports, ())
 
 
 class TailnetTests(unittest.TestCase):
@@ -377,19 +380,32 @@ class TailnetTests(unittest.TestCase):
             ["not_allowed", "out_of_scope"],
         )
 
-    def test_load_settings_reads_and_normalises_the_tailnet_map(self) -> None:
-        with tempfile.NamedTemporaryFile() as key:
-            env = {
-                "SSH_USER": "agent",
-                "SSH_KEY_PATH": key.name,
-                "NOTIFY_HOST_TAILNET": (
-                    '{"HOST1.Example.COM.":"203.0.113.10",'
-                    '"host2.example.com":" 203.0.113.11 ",'
-                    '"host3.example.com":"HOST.example.ts.net"}'
-                ),
-            }
-            with mock.patch.dict(os.environ, env, clear=True):
-                settings = ssh_probe.load_settings()
+    def test_load_settings_reads_tailnets_from_cms_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as state:
+            cache_dir = pathlib.Path(state) / "notify-agent"
+            cache_dir.mkdir(parents=True)
+            (cache_dir / "bot-settings-cache.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "targets": {},
+                        "sources": [],
+                        "hosts": [
+                            {"name": "HOST1.Example.COM.", "sshPort": 22, "tailnet": "203.0.113.10"},
+                            {"name": "host2.example.com", "sshPort": 22, "tailnet": " 203.0.113.11 "},
+                            {"name": "host3.example.com", "sshPort": 22, "tailnet": "HOST.example.ts.net"},
+                        ],
+                    }
+                )
+            )
+            with tempfile.NamedTemporaryFile() as key:
+                env = {
+                    "SSH_USER": "agent",
+                    "SSH_KEY_PATH": key.name,
+                    "XDG_STATE_HOME": state,
+                }
+                with mock.patch.dict(os.environ, env, clear=True):
+                    settings = ssh_probe.load_settings()
         self.assertEqual(
             settings.host_tailnets,
             (
@@ -399,47 +415,24 @@ class TailnetTests(unittest.TestCase):
             ),
         )
 
-    def test_malformed_tailnet_map_fails_naming_the_variable_only(self) -> None:
-        long_label = "a" * 64
-        long_name = ".".join(["a" * 63] * 4)  # 255 characters
-        cases = (
-            "not json",
-            "[]",
-            '"host1.example.com"',
-            '{"host1.example.com":"999.1.1.1"}',
-            '{"host1.example.com":"203.0.113"}',
-            '{"host1.example.com":"203.0.113.10.1"}',
-            '{"host1.example.com":"01.2.3.4"}',
-            '{"host1.example.com":112}',
-            '{"host1.example.com":null}',
-            '{"bad host":"203.0.113.10"}',
-            '{"host1.example.com":"203.0.113.10","bad host":"203.0.113.11"}',
-            '{"host1.example.com":"-bad.example.ts.net"}',
-            '{"host1.example.com":"bad-.example.ts.net"}',
-            '{"host1.example.com":"bad..example.ts.net"}',
-            '{"host1.example.com":"bad_host.example.ts.net"}',
-            '{"host1.example.com":"host.example.ts.net."}',
-            '{"host1.example.com":"host.example.ts.net:22"}',
-            '{"host1.example.com":"https://host.example.ts.net"}',
-            f'{{"host1.example.com":"{long_label}.example.ts.net"}}',
-            f'{{"host1.example.com":"{long_name}"}}',
-        )
+    def test_malformed_or_missing_cache_yields_no_tailnets(self) -> None:
+        cases = (None, b"not json", b"[]", b'{"hosts":"bad"}')
         with tempfile.NamedTemporaryFile() as key:
             for raw in cases:
                 with self.subTest(raw=raw):
-                    env = {
-                        "SSH_USER": "agent",
-                        "SSH_KEY_PATH": key.name,
-                        "NOTIFY_HOST_TAILNET": raw,
-                    }
-                    with mock.patch.dict(os.environ, env, clear=True):
-                        with self.assertRaises(ssh_probe.ConfigError) as raised:
-                            ssh_probe.load_settings()
-                    message = str(raised.exception)
-                    self.assertIn("NOTIFY_HOST_TAILNET", message)
-                    self.assertNotIn("bad host", message)
-                    self.assertNotIn(raw, message)
-                    self.assertNotIn("203.0.113.10", message)
+                    with tempfile.TemporaryDirectory() as state:
+                        if raw is not None:
+                            cache_dir = pathlib.Path(state) / "notify-agent"
+                            cache_dir.mkdir(parents=True)
+                            (cache_dir / "bot-settings-cache.json").write_bytes(raw)
+                        env = {
+                            "SSH_USER": "agent",
+                            "SSH_KEY_PATH": key.name,
+                            "XDG_STATE_HOME": state,
+                        }
+                        with mock.patch.dict(os.environ, env, clear=True):
+                            settings = ssh_probe.load_settings()
+                    self.assertEqual(settings.host_tailnets, ())
 
 
 class LocalHostTests(unittest.TestCase):
@@ -1190,7 +1183,8 @@ class StatusReadTests(StateHomeMixin, unittest.TestCase):
 
 class ConfigurationTests(unittest.TestCase):
     def test_not_configured_is_explicit_and_not_an_error(self) -> None:
-        with mock.patch.dict(os.environ, {}, clear=True):
+        env = {"NOTIFY_ALLOWED_HOSTS": '["host1.example.com"]'}
+        with mock.patch.dict(os.environ, env, clear=True):
             payload = ssh_probe.probe(["host1.example.com"], connector=Connector())
         self.assertFalse(payload["configured"])
         self.assertIn("SSH is not configured", payload["message"])
@@ -1209,8 +1203,8 @@ class ConfigurationTests(unittest.TestCase):
             env = {
                 "SSH_USER": "agent",
                 "SSH_KEY_PATH": key.name,
-                "SSH_ALLOWED_HOSTS": (
-                    "host1.example.com,host2.example.com,host3.example.com"
+                "NOTIFY_ALLOWED_HOSTS": (
+                    '["host1.example.com","host2.example.com","host3.example.com"]'
                 ),
                 "NOTIFY_HOST_SCOPE": '["host3.example.com"]',
             }
@@ -1233,28 +1227,44 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(connector.calls, [("host3.example.com", 5.0)])
 
     def test_selftest_reports_configuration_without_connecting(self) -> None:
-        with tempfile.NamedTemporaryFile() as key:
-            env = {
-                "SSH_USER": "agent",
-                "SSH_KEY_PATH": key.name,
-                "SSH_TIMEOUT_SECONDS": "5",
-                "SSH_TOTAL_TIMEOUT_SECONDS": "20",
-                "SSH_ALLOWED_HOSTS": "host1.example.com,host3.example.com",
-                "NOTIFY_HOST_PORTS": '{"host1.example.com":2222}',
-                "NOTIFY_HOST_TAILNET": (
-                    '{"host1.example.com":"203.0.113.10"}'
-                ),
-                "NOTIFY_LOCAL_HOST": "host1.example.com",
-            }
-            boom = mock.Mock(side_effect=AssertionError("must not connect"))
-            stdout = io.StringIO()
-            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
-                ssh_probe, "_connector", boom
-            ), mock.patch.object(
-                ssh_probe, "_default_gateway", return_value="172.27.0.1"
-            ), contextlib.redirect_stdout(stdout):
-                rc = ssh_probe.selftest()
-        output = stdout.getvalue()
+        with tempfile.TemporaryDirectory() as state:
+            cache_dir = pathlib.Path(state) / "notify-agent"
+            cache_dir.mkdir(parents=True)
+            (cache_dir / "bot-settings-cache.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "targets": {},
+                        "sources": [],
+                        "hosts": [
+                            {
+                                "name": "host1.example.com",
+                                "sshPort": 2222,
+                                "tailnet": "203.0.113.10",
+                            }
+                        ],
+                    }
+                )
+            )
+            with tempfile.NamedTemporaryFile() as key:
+                env = {
+                    "SSH_USER": "agent",
+                    "SSH_KEY_PATH": key.name,
+                    "SSH_TIMEOUT_SECONDS": "5",
+                    "SSH_TOTAL_TIMEOUT_SECONDS": "20",
+                    "NOTIFY_ALLOWED_HOSTS": '["host1.example.com","host3.example.com"]',
+                    "NOTIFY_LOCAL_HOST": "host1.example.com",
+                    "XDG_STATE_HOME": state,
+                }
+                boom = mock.Mock(side_effect=AssertionError("must not connect"))
+                stdout = io.StringIO()
+                with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                    ssh_probe, "_connector", boom
+                ), mock.patch.object(
+                    ssh_probe, "_default_gateway", return_value="172.27.0.1"
+                ), contextlib.redirect_stdout(stdout):
+                    rc = ssh_probe.selftest()
+                output = stdout.getvalue()
         self.assertEqual(rc, 0)
         self.assertIn("ssh configured", output)
         self.assertIn("SSH_KEY_PATH readable", output)
@@ -1301,7 +1311,7 @@ class CmsAllowlistTests(unittest.TestCase):
             env = {
                 "SSH_USER": "agent",
                 "SSH_KEY_PATH": key.name,
-                "SSH_ALLOWED_HOSTS": "legacy.example",
+                "NOTIFY_ALLOWED_HOSTS": '["legacy.example"]',
                 "NOTIFY_ALLOWED_HOSTS": '["cms.example.com"]',
             }
             connector = Connector()
@@ -1321,7 +1331,6 @@ class CmsAllowlistTests(unittest.TestCase):
             env = {
                 "SSH_USER": "agent",
                 "SSH_KEY_PATH": key.name,
-                "SSH_ALLOWED_HOSTS": "host1.example.com",
                 "NOTIFY_ALLOWED_HOSTS": "[]",
             }
             connector = Connector()
@@ -1377,8 +1386,8 @@ class ScopeArgumentTests(unittest.TestCase):
             env = {
                 "SSH_USER": "agent",
                 "SSH_KEY_PATH": key.name,
-                "SSH_ALLOWED_HOSTS": (
-                    "host1.example.com,host2.example.com,host3.example.com"
+                "NOTIFY_ALLOWED_HOSTS": (
+                    '["host1.example.com","host2.example.com","host3.example.com"]'
                 ),
                 "NOTIFY_HOST_SCOPE": json.dumps(run_scope),
             }
@@ -1420,7 +1429,7 @@ class ScopeArgumentTests(unittest.TestCase):
         env = {
             "SSH_USER": "agent",
             "SSH_KEY_PATH": "/run/secrets/id_ed25519",
-            "SSH_ALLOWED_HOSTS": "host3.example.com",
+            "NOTIFY_ALLOWED_HOSTS": '["host3.example.com"]',
         }
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
             ssh_probe, "_connector", Connector()
@@ -1437,13 +1446,16 @@ class DefaultScopeTests(unittest.TestCase):
 
     def _call(self, run_scope, arguments, allowed=None):
         with tempfile.NamedTemporaryFile() as key:
+            allow = (
+                allowed
+                if allowed is not None
+                else "host1.example.com,host2.example.com,host3.example.com"
+            )
             env = {
                 "SSH_USER": "agent",
                 "SSH_KEY_PATH": key.name,
-                "SSH_ALLOWED_HOSTS": (
-                    allowed
-                    if allowed is not None
-                    else "host1.example.com,host2.example.com,host3.example.com"
+                "NOTIFY_ALLOWED_HOSTS": json.dumps(
+                    [h.strip() for h in allow.split(",") if h.strip()]
                 ),
             }
             if run_scope is not None:
