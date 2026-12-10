@@ -21,6 +21,7 @@ import socket
 import stat
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from unittest import mock
@@ -641,6 +642,61 @@ class FailureTests(unittest.TestCase):
         self.assertFalse(last["attempted"])
         self.assertIn("total time cap", last["message"])
 
+    def test_a_connector_that_ignores_its_timeout_is_cut_off(self) -> None:
+        release = threading.Event()
+
+        def connector(host, settings, timeout):
+            release.wait(5)
+            return ssh_probe.Outcome("ok", 1, "connected")
+
+        settings = SETTINGS._replace(timeout=0.05, total_timeout=5.0)
+        try:
+            payload = ssh_probe.probe(
+                ["host1.example.com"], settings, connector=connector
+            )
+        finally:
+            release.set()
+        result = payload["results"][0]
+        self.assertEqual(result["status"], "timeout")
+        self.assertTrue(result["attempted"])
+        self.assertEqual(result["message"], "connection timed out")
+
+    def test_a_connector_returning_an_unexpected_value_is_an_error(self) -> None:
+        def connector(host, settings, timeout):
+            return "not an outcome"
+
+        payload = ssh_probe.probe(
+            ["host1.example.com"], SETTINGS, connector=connector
+        )
+        self.assertEqual(payload["results"][0]["status"], "error")
+
+    def test_a_wall_that_expires_still_lets_the_next_host_run(self) -> None:
+        release = threading.Event()
+        probed = []
+
+        def connector(host, settings, timeout):
+            probed.append(host)
+            if host == "slow.example.com":
+                release.wait(5)
+            return ssh_probe.Outcome("ok", 1, "connected")
+
+        settings = SETTINGS._replace(timeout=0.05, total_timeout=5.0)
+        allowed = SETTINGS.allowed_hosts + ("slow.example.com",)
+        settings = settings._replace(allowed_hosts=allowed)
+        try:
+            payload = ssh_probe.probe(
+                ["slow.example.com", "host1.example.com"],
+                settings,
+                connector=connector,
+            )
+        finally:
+            release.set()
+        self.assertEqual(
+            [result["status"] for result in payload["results"]],
+            ["timeout", "ok"],
+        )
+        self.assertEqual(probed, ["slow.example.com", "host1.example.com"])
+
     def test_secrets_never_appear_in_output(self) -> None:
         payload = ssh_probe.probe(
             ["host1.example.com"], SETTINGS, connector=Connector()
@@ -721,12 +777,42 @@ class StatusLineTests(StateHomeMixin, unittest.TestCase):
             with self.subTest(text=text):
                 self.assertIsNone(ssh_probe.parse_status_line(text))
 
-    def test_only_the_last_non_empty_line_is_used(self) -> None:
+    def test_a_banner_before_the_line_is_ignored(self) -> None:
         line = ssh_probe.parse_status_line(
             "banner text\n" + GOOD_LINE + "\n\n"
         )
         self.assertIsNotNone(line)
         self.assertEqual(line.failed_logins, 2)
+
+    def test_trailing_noise_after_the_line_is_ignored(self) -> None:
+        line = ssh_probe.parse_status_line(
+            GOOD_LINE + "\nWarning: image check was slow\n\n"
+        )
+        self.assertIsNotNone(line)
+        self.assertEqual(line.failed_logins, 2)
+        self.assertEqual(line.keyhash, "59ba804d0837")
+
+    def test_a_malformed_trailer_does_not_hide_an_earlier_good_line(self) -> None:
+        line = ssh_probe.parse_status_line(
+            GOOD_LINE + "\n0|root(1)\n"
+        )
+        self.assertIsNotNone(line)
+        self.assertEqual(line.failed_logins, 2)
+
+    def test_the_last_complete_line_wins(self) -> None:
+        line = ssh_probe.parse_status_line(
+            "1|root(1)|59ba804d0837|no|not-checked\n"
+            "2|root(2)|0e6fb55b3872|yes|1 gluetun\n"
+        )
+        self.assertIsNotNone(line)
+        self.assertEqual(line.failed_logins, 2)
+        self.assertEqual(line.keyhash, "0e6fb55b3872")
+        self.assertIs(line.reboot_required, True)
+
+    def test_output_with_no_complete_line_is_null(self) -> None:
+        self.assertIsNone(
+            ssh_probe.parse_status_line("Warning: nothing to report\n")
+        )
 
     def test_absent_optional_fields_are_null(self) -> None:
         line = ssh_probe.parse_status_line("0|||maybe|")

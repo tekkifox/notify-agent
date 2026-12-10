@@ -109,7 +109,9 @@ plain explanation instead of silently reporting success.
 Fail-soft rules:
 
 * each host has its own timeout (``SSH_TIMEOUT_SECONDS``, default 5), which
-  also bounds the status-line read after the session opens;
+  also bounds the status-line read after the session opens. The connector runs
+  under that wall as well, so a name lookup or a wedged socket that ignores its
+  own timeout cannot overrun the host's budget;
 * the whole call has a deadline (``SSH_TOTAL_TIMEOUT_SECONDS``, default 20), so
   a list of dead hosts cannot stall a scheduled run; hosts that would start
   after the deadline are returned as ``timeout`` with ``attempted: false``;
@@ -141,6 +143,7 @@ import socket
 import struct
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, NamedTuple, Sequence
 
@@ -1067,22 +1070,8 @@ def _status_text(raw: str | None) -> str | None:
     return text
 
 
-def parse_status_line(text: str) -> StatusLine | None:
-    """Parse one ``fails|logins|keyhash|reboot|images`` line.
-
-    Returns None unless a complete five-field line is present. Every other
-    shape -- empty output, a short line, a non-numeric ``fails``, an extra
-    field -- is refused as a whole instead of inventing a partial result.
-    A line with a genuine zero is valid and returns ``failed_logins == 0``.
-    """
-
-    candidate = ""
-    for line in text.splitlines():
-        line = line.strip()
-        if line:
-            candidate = line
-    if not candidate:
-        return None
+def _parse_status_candidate(candidate: str) -> StatusLine | None:
+    """Parse one stripped line, or return None when it is not the status line."""
 
     parts = candidate.split("|", 4)
     if len(parts) != 5:
@@ -1119,6 +1108,28 @@ def parse_status_line(text: str) -> StatusLine | None:
         reboot_required=reboot_required,
         outdated_images=_status_text(images_raw),
     )
+
+
+def parse_status_line(text: str) -> StatusLine | None:
+    """Parse the ``fails|logins|keyhash|reboot|images`` line from output.
+
+    The forced script prints exactly one line, but a host may append a
+    warning, a logout notice or a blank tail. Scanning from the end for the
+    last complete status line keeps that noise from discarding a good result,
+    while every candidate is still validated as a whole: an empty output, a
+    short line, a non-numeric ``fails`` or an extra field is refused instead of
+    inventing a partial result. A line with a genuine zero is valid and
+    returns ``failed_logins == 0``.
+    """
+
+    for line in reversed(text.splitlines()):
+        candidate = line.strip()
+        if not candidate:
+            continue
+        parsed = _parse_status_candidate(candidate)
+        if parsed is not None:
+            return parsed
+    return None
 
 
 def _state_file_path() -> str:
@@ -1348,6 +1359,35 @@ def _probe_with_paramiko(
 _connector: Connector = _probe_with_paramiko
 
 
+def _run_bounded(
+    connector: Connector, host: str, settings: Settings, timeout: float
+) -> tuple[bool, Outcome | None, BaseException | None]:
+    """Run one connector under a hard wall of ``timeout`` seconds.
+
+    Paramiko's own timeouts cover the socket and the handshake, but a name
+    lookup or a wedged read can ignore them. The worker is a daemon thread so
+    an abandoned probe can never keep the process alive; its client is still
+    closed by the connector's own ``finally`` when the call eventually returns.
+    Returns ``(finished, outcome, error)``: ``finished`` is false when the wall
+    expired and the worker is still running.
+    """
+
+    box: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            box["outcome"] = connector(host, settings, timeout)
+        except BaseException as exc:  # classified by the caller, never shown
+            box["error"] = exc
+
+    worker = threading.Thread(target=run, name="ssh-probe", daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        return False, None, None
+    return True, box.get("outcome"), box.get("error")
+
+
 def probe(
     hosts: Sequence[str],
     settings: Settings | None = None,
@@ -1410,10 +1450,17 @@ def probe(
         # The policy checks above already passed, so the map only chooses the
         # port for a host that is allowed to be dialled at all.
         host_settings = settings._replace(port=_port_for(host, settings))
-        try:
-            outcome = connector(host, host_settings, host_timeout)
-        except Exception as exc:
-            outcome = _classify_exception(exc)
+        finished, outcome, error = _run_bounded(
+            connector, host, host_settings, host_timeout
+        )
+        if not finished:
+            # The wall expired: the worker is abandoned and its result is no
+            # longer trustworthy or wanted.
+            outcome = Outcome("timeout", None, FAILURE_MESSAGES["timeout"])
+        elif error is not None:
+            outcome = _classify_exception(error)
+        elif not isinstance(outcome, Outcome):
+            outcome = Outcome("error", None, FAILURE_MESSAGES["error"])
         elapsed = now() - host_started
         results.append(_outcome_result(host, outcome, elapsed))
 
