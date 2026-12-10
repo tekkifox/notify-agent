@@ -46,12 +46,11 @@ other hosts.
 Two independent host boundaries are enforced here, before any socket is
 opened:
 
-* the global allowlist, either ``SSH_ALLOWED_HOSTS`` (default
-  ``host1.example.com,host2.example.com,host3.example.com``) or, when the run
-  came from the CMS, ``NOTIFY_ALLOWED_HOSTS``, a JSON array set by
-  ``scripts/run-prompt.sh`` from the panel's ``hosts`` array. When that
-  variable is present it is authoritative and may be empty (permitting
-  nothing); ``SSH_ALLOWED_HOSTS`` is not consulted; and
+* the global allowlist, ``NOTIFY_ALLOWED_HOSTS``, a JSON array set by
+  ``scripts/run-prompt.sh`` from the CMS bot-settings ``hosts`` array. It is
+  authoritative and may be empty (permitting nothing). There is no manual
+  host-list fallback: the CMS is the source of truth for which hosts may be
+  probed; and
 * the delivery scope for the run, passed in ``NOTIFY_HOST_SCOPE`` by
   ``scripts/run-prompt.sh`` from the selected target's ``host_scope``. The
   optional ``scope`` argument may narrow that list, never widen it. It may be
@@ -70,31 +69,26 @@ Credentials are a single unprivileged key, mounted read-only like the Oracle
 wallet. Configuration comes from the environment and is never echoed:
 
     SSH_USER, SSH_KEY_PATH, SSH_TIMEOUT_SECONDS, SSH_TOTAL_TIMEOUT_SECONDS,
-    SSH_PORT, NOTIFY_HOST_PORTS, NOTIFY_HOST_TAILNET, NOTIFY_LOCAL_HOST,
-    SSH_ALLOWED_HOSTS, NOTIFY_ALLOWED_HOSTS
+    SSH_PORT, NOTIFY_LOCAL_HOST, NOTIFY_ALLOWED_HOSTS
 
-``NOTIFY_HOST_PORTS`` is an optional JSON object of ``{"host": port}`` set by
-the run from the CMS. Port resolution for each host is the map entry, then
-``SSH_PORT``, then the built-in default (22). The map is validated strictly at
-startup: a malformed map fails loudly while naming the variable, and no value
-is echoed. A map entry never widens the allowlist or the run scope: the port
-decides where to dial, never which hosts are permitted.
+Per-host SSH ports come from the CMS bot-settings ``hosts`` array (read from
+the resolved CMS cache). Port resolution for each host is the CMS entry, then
+``SSH_PORT``, then the built-in default (22). A port never widens the
+allowlist or the run scope: it decides where to dial, never which hosts are
+permitted.
 
-``NOTIFY_HOST_TAILNET`` is an optional JSON object of
-``{"host": "<ipv4-or-hostname>"}`` set by the run from the CMS. When a host has
-an entry there, the probe dials that target instead of the panel name; the
-panel name is still the only thing the allowlist and run scope are matched
-against, and it is still the name a result reports. A host without an entry is
-dialled by name exactly as before. The target decides where to dial, never
-which hosts are permitted. The map is validated strictly at startup like the
-port map, naming only the variable. Preference order is the tailnet target,
-then the panel name.
+Per-host tailnet targets come from the CMS bot-settings ``hosts`` array
+(read from the resolved CMS cache). When a host has a tailnet target, the
+probe dials that target instead of the panel name; the panel name is still
+the only thing the allowlist and run scope are matched against, and it is
+still the name a result reports. A host without a tailnet target is dialled by
+name. The target decides where to dial, never which hosts are permitted.
 
 ``NOTIFY_LOCAL_HOST`` is the optional panel name of the host the agent itself
 runs on. When it is set and the requested host equals it, the probe dials the
 container's default gateway (the host, read from ``/proc/net/route``) instead
-of the tailnet target, keeping the host's own port from
-``NOTIFY_HOST_PORTS``. A host cannot reach its own tailnet address from inside
+of the tailnet target, keeping the host's own port from the CMS hosts data. A
+host cannot reach its own tailnet address from inside
 the container (a hairpin), but the default gateway reaches the host's sshd.
 The local marker is matched against the panel name after normalisation and
 never changes which hosts are permitted; a host that is not the marker is
@@ -156,34 +150,20 @@ PROTOCOL_VERSIONS = (
     "2025-11-25",
 )
 
-# The old host report's default list, mirrored here so SSH checks cover the
-# same machines. Entries cover themselves and their subdomains.
-DEFAULT_ALLOWED_HOSTS = (
-    "host1.example.com",
-    "host2.example.com",
-    "host3.example.com",
-)
+# The CMS bot-settings hosts data is the source of truth. NOTIFY_ALLOWED_HOSTS
+# carries the resolved names when the run came from the CMS (or its cache).
 
 # Set by run-prompt.sh for a target with a host_scope. JSON array, or a
 # comma-separated string for a hand-run process. The MCP server is a child of
 # the opencode process, so it inherits this value.
 HOST_SCOPE_ENV = "NOTIFY_HOST_SCOPE"
 
-# Set by run-prompt.sh only when the CMS supplied the configuration. JSON array
-# of the panel's host names, in panel order. When present it is the whole
-# global allowlist (including an empty array, which permits nothing) and
-# SSH_ALLOWED_HOSTS is not consulted. Absent keeps the old behaviour.
+# Set by run-prompt.sh when the CMS (or its cache) supplied the configuration.
+# JSON array of the panel's host names, in panel order. It is the whole global
+# allowlist (including an empty array, which permits nothing).
 ALLOWED_HOSTS_ENV = "NOTIFY_ALLOWED_HOSTS"
 
-# Set by run-prompt.sh / discord_inbound.py from the CMS hosts array. JSON
-# object of host to port. Optional: without it every host uses SSH_PORT.
-HOST_PORTS_ENV = "NOTIFY_HOST_PORTS"
-
-# Set by run-prompt.sh / discord_inbound.py from the CMS hosts array. JSON
-# object of host to a tailnet target (an IPv4 address or a MagicDNS hostname).
-# Optional: without an entry a host is dialled by its panel name. Keys are
-# always panel names, never addresses.
-HOST_TAILNET_ENV = "NOTIFY_HOST_TAILNET"
+# Per-host tailnet targets come from the CMS hosts array (cache).
 
 # Set by the deployment, not by a run: the panel name of the host the agent
 # itself runs on. A host cannot reach its own tailnet address from inside the
@@ -487,47 +467,55 @@ def _port() -> int:
     return value
 
 
-def _host_ports() -> tuple[tuple[str, int], ...]:
-    """Parse NOTIFY_HOST_PORTS strictly, naming the variable only.
+def _bot_config_cache_path() -> str:
+    state_home = (_env("XDG_STATE_HOME") or "").strip()
+    if state_home:
+        base = os.path.expanduser(state_home)
+    else:
+        base = os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(base, "notify-agent", "bot-settings-cache.json")
 
-    A malformed map is a configuration error, not something to half-apply: a
-    wrong port is invisible until a probe fails, so guessing is worse than
-    refusing to start. No host or port value is echoed in the message.
+
+def _host_ports() -> tuple[tuple[str, int], ...]:
+    """Load per-host SSH ports from the CMS bot-settings hosts data.
+
+    The CMS is the source of truth. Ports come from the cached CMS document
+    (written by bot_config.py when it resolves configuration). When no usable
+    CMS host data is available, there is no per-host port map and SSH_PORT
+    applies.
     """
 
-    raw = _env(HOST_PORTS_ENV)
-    if not raw:
+    # Read the CMS cache written by the resolver. Never read a manual host-list
+    # env var.
+    path = _bot_config_cache_path()
+    try:
+        with open(path, "rb") as handle:
+            raw_doc = handle.read()
+    except OSError:
         return ()
     try:
-        parsed = json.loads(raw)
-    except (TypeError, ValueError):
-        raise ConfigError(
-            f"{HOST_PORTS_ENV} must be a JSON object of host to port",
-            not_configured=False,
-        ) from None
-    if not isinstance(parsed, dict):
-        raise ConfigError(
-            f"{HOST_PORTS_ENV} must be a JSON object of host to port",
-            not_configured=False,
-        )
+        document = json.loads(raw_doc.decode("utf-8"))
+    except Exception:
+        return ()
+    hosts = document.get("hosts") if isinstance(document, dict) else None
+    if not isinstance(hosts, list):
+        return ()
 
     entries: dict[str, int] = {}
-    for name, port in parsed.items():
-        host = _canonical(name) if isinstance(name, str) else ""
+    for entry in hosts:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        if not isinstance(name, str):
+            continue
+        host = _canonical(name)
         if not host or not HOST_PATTERN.match(host):
-            raise ConfigError(
-                f"{HOST_PORTS_ENV} contains an invalid host name",
-                not_configured=False,
-            )
-        if (
-            isinstance(port, bool)
-            or not isinstance(port, int)
-            or not 1 <= port <= 65535
-        ):
-            raise ConfigError(
-                f"{HOST_PORTS_ENV} ports must be whole numbers between 1 and 65535",
-                not_configured=False,
-            )
+            continue
+        port = entry.get("sshPort")
+        if isinstance(port, bool) or not isinstance(port, int):
+            continue
+        if not 1 <= port <= 65535:
+            continue
         entries[host] = port
     return tuple(entries.items())
 
@@ -543,50 +531,42 @@ def _port_for(host: str, settings: Settings) -> int:
 
 
 def _host_tailnets() -> tuple[tuple[str, str], ...]:
-    """Parse NOTIFY_HOST_TAILNET strictly, naming the variable only.
+    """Load per-host tailnet targets from the CMS bot-settings hosts data.
 
-    The map is keyed by panel name and valued by an IPv4 address or a
-    hostname. A malformed map or target is a configuration error, not
-    something to half-apply: a wrong destination is invisible until a probe
-    fails, so refusing to start beats guessing. No host or target value is
-    echoed in the message.
+    The CMS is the source of truth. Targets come from the cached CMS document.
+    When no usable CMS host data is available, there is no tailnet map.
     """
 
-    raw = _env(HOST_TAILNET_ENV)
-    if not raw:
+    path = _bot_config_cache_path()
+    try:
+        with open(path, "rb") as handle:
+            raw_doc = handle.read()
+    except OSError:
         return ()
     try:
-        parsed = json.loads(raw)
-    except (TypeError, ValueError):
-        raise ConfigError(
-            f"{HOST_TAILNET_ENV} must be a JSON object of host to tailnet target",
-            not_configured=False,
-        ) from None
-    if not isinstance(parsed, dict):
-        raise ConfigError(
-            f"{HOST_TAILNET_ENV} must be a JSON object of host to tailnet target",
-            not_configured=False,
-        )
+        document = json.loads(raw_doc.decode("utf-8"))
+    except Exception:
+        return ()
+    hosts = document.get("hosts") if isinstance(document, dict) else None
+    if not isinstance(hosts, list):
+        return ()
 
     entries: dict[str, str] = {}
-    for name, target in parsed.items():
-        host = _canonical(name) if isinstance(name, str) else ""
+    for entry in hosts:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        if not isinstance(name, str):
+            continue
+        host = _canonical(name)
         if not host or not HOST_PATTERN.match(host):
-            raise ConfigError(
-                f"{HOST_TAILNET_ENV} contains an invalid host name",
-                not_configured=False,
-            )
+            continue
+        target = entry.get("tailnet")
         if not isinstance(target, str):
-            raise ConfigError(
-                f"{HOST_TAILNET_ENV} targets must be IPv4 addresses or hostnames",
-                not_configured=False,
-            )
+            continue
         target = target.strip()
         if not _is_tailnet_target(target):
-            raise ConfigError(
-                f"{HOST_TAILNET_ENV} targets must be IPv4 addresses or hostnames",
-                not_configured=False,
-            )
+            continue
         entries[host] = target
     return tuple(entries.items())
 
@@ -678,31 +658,28 @@ def _dial_for(host: str, settings: Settings) -> str:
 
 
 def parse_allowed_hosts(value: str | None = None) -> tuple[str, ...]:
-    """Return the normalised allowlist, falling back to the defaults.
+    """Return the normalised allowlist from a comma-separated string.
 
-    ``None`` reads ``SSH_ALLOWED_HOSTS``; an empty or comma-only value also
-    means the defaults, so a fresh deployment probes the three captain hosts
-    rather than silently allowing none.
+    An empty value means no hosts are allowed. There is no default host list
+    the CMS is the source of truth.
     """
 
-    raw = _env("SSH_ALLOWED_HOSTS") if value is None else value
+    raw = "" if value is None else value
     entries: list[str] = []
     for part in raw.split(","):
         host = part.strip().lower().rstrip(".")
         if host and host not in entries:
             entries.append(host)
-    return tuple(entries) if entries else DEFAULT_ALLOWED_HOSTS
+    return tuple(entries)
 
 
 def _cms_allowed_hosts() -> tuple[str, ...] | None:
     """Read ``NOTIFY_ALLOWED_HOSTS``, or return None when it is not set.
 
-    The run sets this only when the CMS supplied the configuration, so its
-    presence means the panel's host list is the whole allowlist. It is a JSON
-    array and is authoritative even when empty: an empty array permits no
-    host, rather than falling back to ``SSH_ALLOWED_HOSTS`` or the built-in
-    placeholder list. A malformed value fails closed and names only the
-    variable.
+    The run sets this when the CMS (or its cache) supplied the configuration,
+    so its presence means the panel's host list is the whole allowlist. It is
+    a JSON array and is authoritative even when empty: an empty array permits
+    no host. A malformed value fails closed and names only the variable.
     """
 
     raw = _env(ALLOWED_HOSTS_ENV)
@@ -845,9 +822,8 @@ def load_settings() -> Settings:
         timeout=timeout,
         total_timeout=total_timeout,
         port=_port(),
-        allowed_hosts=(
-            cms_allowed if cms_allowed is not None else parse_allowed_hosts()
-        ),
+        # CMS is the source of truth for the allowlist.
+        allowed_hosts=cms_allowed if cms_allowed is not None else (),
         host_ports=_host_ports(),
         host_tailnets=_host_tailnets(),
         local_host=local_host,
@@ -1410,7 +1386,7 @@ def probe(
             config_error = exc
             settings = None
 
-    allowed = settings.allowed_hosts if settings else parse_allowed_hosts()
+    allowed = settings.allowed_hosts if settings else (_cms_allowed_hosts() or ())
     scopes = [entry for entry in (run_scope, scope) if entry]
     started = now()
     deadline = started + settings.total_timeout if settings else None

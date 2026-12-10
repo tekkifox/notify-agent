@@ -7,10 +7,10 @@ module is the single resolver both delivery paths use:
 * ``scripts/run-prompt.sh`` needs ``NOTIFY_TARGETS`` for a scheduled prompt.
 * ``scripts/discord_inbound.py`` needs ``NOTIFY_TARGETS`` and
   ``NOTIFY_INBOUND_SOURCES`` for inbound replies.
-* both need ``NOTIFY_HOST_PORTS`` so ``mcp/ssh_probe.py`` dials a host's own
-  SSH port instead of the single global one, and ``NOTIFY_HOST_TAILNET`` so a
-  host recorded with a tailnet target (an address or a MagicDNS name) is
-  dialled there instead of by its public panel name.
+* both need per-host SSH ports and tailnet targets from the CMS ``hosts``
+  data so ``mcp/ssh_probe.py`` dials the right port and, when a host has a
+  tailnet target (an address or a MagicDNS name), dials that target instead
+  of its public panel name.
 
 Precedence is CMS, then the last good cached copy, then the environment.  The
 resolver never raises for a CMS problem: a website outage must not silence the
@@ -24,7 +24,7 @@ hostname.  A malformed entry is dropped individually and counted in the
 one-line source log; a malformed optional tailnet target is dropped without
 discarding the host's port, and never invalidates the rest of the document or
 changes which hosts are permitted.  The tailnet map is emitted as
-``NOTIFY_HOST_TAILNET`` and is consulted only after the allowlist and run scope
+the tailnet target and is consulted only after the allowlist and run scope
 have been checked against the panel name.
 
 The panel means "report on all hosts" by omitting a target's ``host_scope``.
@@ -83,8 +83,6 @@ CACHE_DIR_NAME = "notify-agent"
 CACHE_FILE_NAME = "bot-settings-cache.json"
 LOG_PREFIX = "config"
 
-HOST_PORTS_ENV = "NOTIFY_HOST_PORTS"
-HOST_TAILNET_ENV = "NOTIFY_HOST_TAILNET"
 MAX_HOST_CHARS = 253
 MIN_PORT = 1
 MAX_PORT = 65535
@@ -234,49 +232,15 @@ def _format_seconds(value: float) -> str:
     return f"{value:g}s"
 
 
-def _env_host_ports(environ: Mapping[str, str]) -> tuple[str, int]:
-    """Return the inherited map verbatim and its entry count for the log.
-
-    The environment path is byte-for-byte pass-through: ``ssh_probe.py`` owns
-    strict validation and fails loudly rather than the resolver rewriting it.
-    """
-
-    raw = environ.get(HOST_PORTS_ENV) or ""
-    count = 0
-    if raw.strip():
-        try:
-            parsed = json.loads(raw)
-        except (TypeError, ValueError):
-            parsed = None
-        if isinstance(parsed, dict):
-            count = len(parsed)
-    return raw, count
-
-
-def _env_host_tailnets(environ: Mapping[str, str]) -> str:
-    """Return the inherited tailnet map verbatim.
-
-    Like the port map, the environment value is passed through unchanged;
-    ``ssh_probe.py`` owns its validation and never echoes a value.
-    """
-
-    return environ.get(HOST_TAILNET_ENV) or ""
-
-
 def _env_resolution(
     environ: Mapping[str, str], reason: str = ""
 ) -> Resolution:
-    host_ports_json, host_ports_count = _env_host_ports(environ)
     return Resolution(
         targets_json=environ.get("NOTIFY_TARGETS") or "",
         sources_json=environ.get("NOTIFY_INBOUND_SOURCES") or "",
         source="env",
         reason=reason,
-        host_ports_json=host_ports_json,
-        host_tailnets_json=_env_host_tailnets(environ),
         chart_hosts_json=environ.get("NOTIFY_CHART_HOSTS") or "",
-        hosts_total=host_ports_count,
-        host_ports_count=host_ports_count,
     )
 
 

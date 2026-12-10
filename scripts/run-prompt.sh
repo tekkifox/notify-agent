@@ -938,6 +938,7 @@ print(json.load(sys.stdin).get(sys.argv[1], ""), end="")
 # chart-host list from the panel's hosts array follows the same rule.
 env_chart_hosts=${NOTIFY_CHART_HOSTS:-}
 chart_hosts_json=$env_chart_hosts
+preserved_allowed_hosts=${NOTIFY_ALLOWED_HOSTS-}
 unset NOTIFY_ALLOWED_HOSTS
 unset NOTIFY_CHART_HOSTS
 if [ -n "${BOT_SETTINGS_URL:-}" ]; then
@@ -954,55 +955,33 @@ if [ -n "${BOT_SETTINGS_URL:-}" ]; then
                 printf 'run-prompt: could not read resolved targets; using NOTIFY_TARGETS from the environment\n' >&2
                 resolved_targets=${NOTIFY_TARGETS:-}
             }
-            resolved_host_ports=$(printf '%s' "$resolved_config" | json_value host_ports) || {
-                printf 'run-prompt: could not read resolved SSH ports; using the environment\n' >&2
-                resolved_host_ports=${NOTIFY_HOST_PORTS:-}
-            }
-            resolved_host_tailnets=$(printf '%s' "$resolved_config" | json_value host_tailnets) || {
-                printf 'run-prompt: could not read resolved tailnet addresses; using the environment\n' >&2
-                resolved_host_tailnets=${NOTIFY_HOST_TAILNET:-}
-            }
             resolved_chart_hosts=$(printf '%s' "$resolved_config" | json_value chart_hosts) || resolved_chart_hosts=
             resolved_source=$(printf '%s' "$resolved_config" | json_value source) || resolved_source=
             resolved_hosts=$(printf '%s' "$resolved_config" | json_value hosts) || resolved_hosts=
         else
             resolved_targets=${NOTIFY_TARGETS:-}
-            resolved_host_ports=${NOTIFY_HOST_PORTS:-}
-            resolved_host_tailnets=${NOTIFY_HOST_TAILNET:-}
             resolved_chart_hosts=$env_chart_hosts
         fi
         chart_hosts_json=$resolved_chart_hosts
         NOTIFY_TARGETS=$resolved_targets
         export NOTIFY_TARGETS
-        # Per-host SSH ports are optional. Export the resolved map when there
-        # is one, and clear an inherited value when the panel has none so the
-        # global SSH_PORT governs; ssh_probe.py does the same for a hand-run.
-        if [ -n "$resolved_host_ports" ]; then
-            NOTIFY_HOST_PORTS=$resolved_host_ports
-            export NOTIFY_HOST_PORTS
-        else
-            unset NOTIFY_HOST_PORTS
-        fi
-        # The tailnet map travels with the port map and is cleared on the same
-        # terms, so a host is never dialled at an inherited address.
-        if [ -n "$resolved_host_tailnets" ]; then
-            NOTIFY_HOST_TAILNET=$resolved_host_tailnets
-            export NOTIFY_HOST_TAILNET
-        else
-            unset NOTIFY_HOST_TAILNET
-        fi
-        # When the CMS supplied the configuration, its hosts array is the SSH
-        # allowlist: the probe must not consult SSH_ALLOWED_HOSTS, so there is
-        # no second, hand-maintained host list. The JSON array is handed over
-        # verbatim (including []) so an empty panel list permits nothing
-        # instead of falling back to the built-in placeholder defaults. The
-        # cache and environment paths keep today's SSH_ALLOWED_HOSTS gate.
-        if [ "$resolved_source" = "cms" ] && [ -n "$resolved_hosts" ]; then
+        # The CMS hosts array (or its cached copy) is the SSH allowlist. The CMS
+        # is the source of truth for which hosts may be probed; there is no manual
+        # allowlist fallback. The JSON array is handed over verbatim (including
+        # []) so an empty panel list permits nothing.
+        if { [ "$resolved_source" = "cms" ] || [ "$resolved_source" = "cache" ]; } && [ -n "$resolved_hosts" ]; then
             NOTIFY_ALLOWED_HOSTS=$resolved_hosts
             export NOTIFY_ALLOWED_HOSTS
         fi
     else
         printf 'run-prompt: python3 is not installed; using NOTIFY_TARGETS from the environment\n' >&2
+    fi
+else
+    # No CMS URL: keep a pre-supplied allowlist (e.g. a test or manual run)
+    # as the host list. The 3 removed manual host-list vars are not consulted.
+    if [ -n "$preserved_allowed_hosts" ]; then
+        NOTIFY_ALLOWED_HOSTS=$preserved_allowed_hosts
+        export NOTIFY_ALLOWED_HOSTS
     fi
 fi
 
@@ -1197,9 +1176,8 @@ fi
 # target that omits it is likewise unscoped. Resolve the run's host universe
 # here so the prefetches, the chart scope and the known-host filter cannot read
 # an absent scope as "nothing". An explicit scope is used exactly as given and
-# is never widened. The universe is the CMS panel list (including an explicit
-# empty list, which permits nothing), then the SSH allowlist, then the ordered
-# known-host list, matching the order used elsewhere in the run.
+# is never widened. The universe is the CMS hosts array (including an explicit
+# empty list, which permits nothing), which is the only source of truth.
 run_host_scope_json=$target_host_scope_json
 run_host_scope_count=$(printf '%s' "$run_host_scope_json" | jq 'length' 2>/dev/null) || run_host_scope_count=0
 if [ "$target_known" -eq 1 ] && [ "$run_host_scope_count" -eq 0 ]; then
@@ -1209,17 +1187,9 @@ if [ "$target_known" -eq 1 ] && [ "$run_host_scope_count" -eq 0 ]; then
             then map(select(type == "string" and length > 0))
             else [] end
         ' 2>/dev/null) || run_host_scope_json='[]'
-    elif [ -n "${SSH_ALLOWED_HOSTS:-}" ]; then
-        run_host_scope_json=$(printf '%s' "$SSH_ALLOWED_HOSTS" | jq -Rc '
-            split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))
-        ' 2>/dev/null) || run_host_scope_json='[]'
     else
-        # No configured host means nothing to prefetch. Do not fall back to the
-        # placeholder names used by the report template: those are not this
-        # deployment's hosts and probing them would dial a stranger's machine.
-        run_host_scope_json=$(printf '%s\n' "${HOST_REPORT_HOSTS:-}" | jq -Rc '
-            split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))
-        ' 2>/dev/null) || run_host_scope_json='[]'
+        # No CMS host list means nothing to prefetch.
+        run_host_scope_json='[]'
     fi
     # One entry per host, in the configured order.
     run_host_scope_json=$(printf '%s' "$run_host_scope_json" | jq -c '
@@ -1261,34 +1231,23 @@ case "${NOTIFY_CHARTS:-}" in
         ;;
 esac
 
-# The old host report always listed a configured set of hosts, even when one
-# sent no samples. Mirror that here: HOST_REPORT_HOSTS is the ordered known-host
-# list. An explicit host_scope narrows it; an absent one is "no narrowing", so
-# every configured report host stays on the list. The agent cannot read the
-# environment, so the list is carried into the instruction.
-host_report_hosts_raw=${HOST_REPORT_HOSTS:-host1.example.com,host2.example.com,host3.example.com}
+# The host report always lists the configured hosts, even when one sent no
+# samples. The CMS hosts array is the source of truth for that ordered list.
+# An explicit host_scope narrows it; an absent one means every configured CMS
+# host. The agent cannot read the environment, so the list is carried into the
+# instruction.
 known_hosts_rendered=
 if command -v jq >/dev/null 2>&1; then
-    known_hosts_list=$(printf '%s' "$host_report_hosts_raw" | jq -Rr --argjson scope "$target_host_scope_json" '
-        def norm: ascii_downcase | gsub("\\.+$"; "");
-        ($scope | map(norm)) as $allowed
-        | split(",")
-        | map(gsub("^\\s+|\\s+$"; "") | norm)
-        | map(select(length > 0))
-        | map(. as $h
-              | select(($allowed | length) == 0
-                       or any($allowed[];
-                              . as $e
-                              | ($h == $e) or ($h | endswith("." + $e)))))
-        | join(",")
+    known_hosts_list=$(printf '%s' "$run_host_scope_json" | jq -r '
+        [ .[] | select(type == "string" and length > 0) ] | join(",")
     ' 2>/dev/null) || {
-        printf 'run-prompt: could not resolve HOST_REPORT_HOSTS\n' >&2
+        printf 'run-prompt: could not resolve the configured host list\n' >&2
         exit 1
     }
     known_hosts_rendered=$(printf '%s' "$known_hosts_list" | jq -Rr '
         split(",") | map(select(length > 0) | "`" + . + "`") | join(", ")
     ') || {
-        printf 'run-prompt: could not render HOST_REPORT_HOSTS\n' >&2
+        printf 'run-prompt: could not render the configured host list\n' >&2
         exit 1
     }
 fi

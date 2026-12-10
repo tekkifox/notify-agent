@@ -600,7 +600,6 @@ class OpenCodeConfigTests(unittest.TestCase):
     def test_host_scope_is_exported_to_the_mcp_child(self) -> None:
         self.assertIn("NOTIFY_HOST_SCOPE=$target_host_scope_json", RUN_PROMPT)
         self.assertIn("export NOTIFY_HOST_SCOPE", RUN_PROMPT)
-        self.assertIn("HOST_REPORT_HOSTS", RUN_PROMPT)
 
     def test_runbooks_are_default_deny_for_the_mcp_child(self) -> None:
         self.assertIn("NOTIFY_RUNBOOKS_ALLOWED=1", RUN_PROMPT)

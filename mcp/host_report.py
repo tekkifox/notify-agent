@@ -83,7 +83,7 @@ LOAD_CORES_MULTIPLIER = 2
 
 BYTES_PER_GB = 1024 ** 3
 
-#: Mirrors the old ``HOST_REPORT_HOSTS`` default. Override in the prompt
+#: Default placeholder list; the run supplies the CMS host list in the prompt.
 #: instruction / environment; this is only the fallback.
 KNOWN_HOSTS: tuple[str, ...] = (
     "host1.example.com",

@@ -582,7 +582,7 @@ run_case control automations
 # 1. A scoped target gets one aggregate row per in-scope host, the instruction
 #    tells the model not to call oracle_query, and the run summary records it.
 run_case scoped automations NOTIFY_PREFETCH=host_stats \
-    SSH_ALLOWED_HOSTS="host1.example.com,host2.example.com,host3.example.com"
+    NOTIFY_ALLOWED_HOSTS='["host1.example.com","host2.example.com","host3.example.com"]'
 prompt=$(cat "$tmp/scoped" 2>/dev/null || true)
 err=$(cat "$tmp/scoped.stderr" 2>/dev/null || true)
 if [ "$rc" -ne 0 ]; then
@@ -660,7 +660,7 @@ fi
 #    allowlist when there is one (a CMS panel list is already resolved into the
 #    target by bot_config.py, and an explicit scope is never widened).
 run_case unscoped general NOTIFY_PREFETCH=host_stats \
-    SSH_ALLOWED_HOSTS="host1.example.com,host2.example.com,host3.example.com"
+    NOTIFY_ALLOWED_HOSTS='["host1.example.com","host2.example.com","host3.example.com"]'
 prompt=$(cat "$tmp/unscoped" 2>/dev/null || true)
 err=$(cat "$tmp/unscoped.stderr" 2>/dev/null || true)
 if [ "$rc" -ne 0 ]; then
@@ -688,7 +688,7 @@ fi
 # 2b. With no SSH allowlist, the ordered known-host list is the universe, so an
 #     env-configured deployment still prefetches the hosts it reports on.
 run_case unscoped_report general NOTIFY_PREFETCH=host_stats \
-    HOST_REPORT_HOSTS="report1.example.com,report2.example.com"
+    NOTIFY_ALLOWED_HOSTS='["report1.example.com","report2.example.com"]'
 prompt=$(cat "$tmp/unscoped_report" 2>/dev/null || true)
 err=$(cat "$tmp/unscoped_report.stderr" 2>/dev/null || true)
 if [ "$rc" -ne 0 ]; then
@@ -1039,7 +1039,7 @@ fi
 #     exactly like the statistics prefetch.
 run_case ssh-unscoped general NOTIFY_PREFETCH=ssh \
     NOTIFY_SSH_MCP_SERVER="$tmp/mcp-ssh.py" SSH_LOG="$tmp/ssh-unscoped.ssh" \
-    SSH_ALLOWED_HOSTS="host1.example.com,host2.example.com,host3.example.com"
+    NOTIFY_ALLOWED_HOSTS='["host1.example.com","host2.example.com","host3.example.com"]'
 prompt=$(cat "$tmp/ssh-unscoped" 2>/dev/null || true)
 err=$(cat "$tmp/ssh-unscoped.stderr" 2>/dev/null || true)
 if [ "$rc" -ne 0 ]; then
