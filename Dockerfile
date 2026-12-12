@@ -10,11 +10,14 @@ ARG ORACLEDB_VERSION=26.1.0
 # paramiko is the only SSH client the image needs. Pin it and its direct
 # dependencies so a rebuild does not silently pick a different crypto stack;
 # the base image has no openssh-client, and paramiko keeps the probe in Python
-# (no shell, no subprocess) as the task requires.
-ARG PARAMIKO_VERSION=3.5.1
+# (no shell, no subprocess) as the task requires. paramiko 5.1 offers the
+# post-quantum mlkem768x25519-sha256 kex only when cryptography exposes
+# ML-KEM (48+), and makes invoke a core dependency, so both are pinned here.
+ARG PARAMIKO_VERSION=5.1.0
 ARG BCRYPT_VERSION=4.2.1
-ARG CRYPTOGRAPHY_VERSION=44.0.0
+ARG CRYPTOGRAPHY_VERSION=48.0.1
 ARG PYNACL_VERSION=1.5.0
+ARG INVOKE_VERSION=3.0.3
 # Charts are rendered inside the container by scripts/host_chart.py. Pillow is
 # a prebuilt wheel on both supported architectures and installs into the same
 # target directory as the MCP dependencies.
@@ -60,6 +63,7 @@ RUN python3 -m pip install --no-cache-dir --disable-pip-version-check \
       "bcrypt==${BCRYPT_VERSION}" \
       "cryptography==${CRYPTOGRAPHY_VERSION}" \
       "PyNaCl==${PYNACL_VERSION}" \
+      "invoke==${INVOKE_VERSION}" \
       "Pillow==${PILLOW_VERSION}"
 
 # Fixed unprivileged identity. The numeric uid is what compose enforces.
