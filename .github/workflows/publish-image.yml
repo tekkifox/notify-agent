@@ -56,7 +56,7 @@ jobs:
       - name: Run the shell suites
         run: |
           set -eu
-          for suite in tests/run-prompt-*.sh tests/notify-targets.sh tests/deploy-gateway.sh; do
+          for suite in tests/run-prompt-*.sh tests/notify-targets.sh tests/deploy-seat.sh; do
             echo "::group::${suite}"
             sh "$suite"
             echo "::endgroup::"
