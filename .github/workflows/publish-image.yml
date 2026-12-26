@@ -128,6 +128,8 @@ jobs:
     if: github.event_name != 'pull_request'
     needs:
       - build
+    outputs:
+      digest: ${{ steps.digest.outputs.digest }}
     steps:
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4
@@ -167,10 +169,29 @@ jobs:
           docker buildx imagetools create "${args[@]}" \
             "${{ env.IMAGE_NAME }}@$(cat /tmp/digests/arm64/digest)"
 
-  # The fleet's stacks are Ansible-managed files on disk. A GitHub-hosted
-  # runner joins the tailnet and asks the deploy seat to pull and recreate the
-  # stack via the seat's deploy-hop forced command; the seat validates the host
-  # and stacks and prints the image id afterwards.
+      # Record the digest of the manifest just published so the deploy job can
+      # pin it in the IaC stack compose file before asking the seat to deploy.
+      - name: Read the published manifest digest
+        id: digest
+        run: |
+          set -euo pipefail
+          digest=$(docker buildx imagetools inspect "ghcr.io/${{ github.repository }}:latest" \
+            --format '{{json .Manifest.Digest}}' | tr -d '"')
+          if ! printf '%s\n' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "::error::published manifest digest is not a valid sha256 digest: $digest"
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  # The fleet's stacks are Ansible-managed files on disk. Before deploying, the
+  # runner bumps the digest pin for this image in the IaC stack compose file via
+  # a reviewed GitLab merge request (IAC_TOKEN is a GitLab token for project
+  # 89411107). It does not trigger an IaC pipeline or converge: the IaC deploy
+  # playbook syncs the stack's compose file from updated main during deploy.
+  #
+  # A GitHub-hosted runner then joins the tailnet and asks the deploy seat to
+  # pull and recreate the stack via the seat's deploy-hop forced command; the
+  # seat validates the host and stacks and prints the image id afterwards.
   #
   # The runner holds only a deploy-seat key authorized for the deploy-hop user
   # (forced command) and the seat's pinned host key, reachable only over the
@@ -182,6 +203,211 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     steps:
+      - name: Bump the stack image pin in infrastructure-as-code
+        env:
+          DIGEST: ${{ needs.merge.outputs.digest }}
+          IAC_TOKEN: ${{ secrets.IAC_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          API_BASE = "https://gitlab.com/api/v4/projects/89411107"
+          FILE_PATH = "ansible/files/stacks/photos/photos-notify-agent/compose.yaml"
+          IMAGE_REPO = "ghcr.io/tekkifox/notify-agent"
+
+          digest = os.environ.get("DIGEST", "")
+          token = os.environ.get("IAC_TOKEN", "")
+          run_id = os.environ.get("GITHUB_RUN_ID", "")
+          run_url = (
+              f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/"
+              f"{os.environ.get('GITHUB_REPOSITORY', 'tekkifox/notify-agent')}/"
+              f"actions/runs/{run_id}"
+          )
+
+          if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+              raise SystemExit(f"error: invalid or missing published digest: {digest!r}")
+          if not token:
+              raise SystemExit("error: IAC_TOKEN secret is not set")
+          if not run_id:
+              raise SystemExit("error: GITHUB_RUN_ID is not set")
+
+          def fail(message):
+              raise SystemExit(f"error: {message}")
+
+          def api(method, path, payload=None, raw=False):
+              url = API_BASE + path
+              headers = {"PRIVATE-TOKEN": token, "Accept": "application/json"}
+              data = None
+              if payload is not None:
+                  data = json.dumps(payload).encode("utf-8")
+                  headers["Content-Type"] = "application/json"
+              request = urllib.request.Request(
+                  url, data=data, headers=headers, method=method
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      body = response.read()
+              except urllib.error.HTTPError as exc:
+                  detail = exc.read().decode("utf-8", "replace")
+                  fail(f"{method} {path} returned HTTP {exc.code}: {detail[:1000]}")
+              except urllib.error.URLError as exc:
+                  fail(f"{method} {path} failed: {exc.reason}")
+              if raw:
+                  return body.decode("utf-8")
+              return json.loads(body.decode("utf-8")) if body else {}
+
+          quoted_path = urllib.parse.quote(FILE_PATH, safe="")
+          compose = api(
+              "GET", f"/repository/files/{quoted_path}/raw?ref=main", raw=True
+          )
+
+          repo_ref = re.compile(r"ghcr\.io/tekkifox/notify-agent(?=$|[\s:@'\"])")
+          digest_ref = re.compile(
+              r"ghcr\.io/tekkifox/notify-agent(?::[A-Za-z0-9_][A-Za-z0-9_.-]*)?"
+              r"@(sha256:[0-9a-f]{64})(?=$|[\s'\"])"
+          )
+          repo_count = len(repo_ref.findall(compose))
+          matches = list(digest_ref.finditer(compose))
+          if repo_count != 1 or len(matches) != 1:
+              fail(
+                  f"expected exactly one digest-pinned {IMAGE_REPO} image line in "
+                  f"{FILE_PATH} at main, found {repo_count} reference(s) and "
+                  f"{len(matches)} valid digest pin(s)"
+              )
+
+          match = matches[0]
+          current_digest = match.group(1)
+          if current_digest == digest:
+              print(f"image pin is already current at {digest}")
+              raise SystemExit(0)
+
+          updated = (
+              compose[: match.start()]
+              + f"{IMAGE_REPO}:latest@{digest}"
+              + compose[match.end() :]
+          )
+
+          hex_digest = digest.split(":", 1)[1]
+          short = hex_digest[:12]
+          branch = f"pin/notify-agent-{short}-run{run_id}"
+          title = f"ci: pin notify-agent to sha256:{short}"
+          description = (
+              f"Bumps the `photos-notify-agent` stack image pin to `{digest}`.\n"
+              f"\n"
+              f"Published by GitHub Actions run {run_url}.\n"
+              f"\n"
+              f"Opened automatically by the notify-agent deploy workflow. It does "
+              f"not trigger an IaC pipeline or converge; the IaC deploy playbook "
+              f"syncs the stack's plain compose file from updated `main` during "
+              f"deploy."
+          )
+
+          api(
+              "POST",
+              "/repository/branches",
+              {"branch": branch, "ref": "main"},
+          )
+          api(
+              "POST",
+              "/repository/commits",
+              {
+                  "branch": branch,
+                  "commit_message": (
+                      f"ci: pin notify-agent to sha256:{short}\n\n"
+                      f"Published manifest digest: {digest}\n"
+                      f"GitHub Actions run: {run_url}"
+                  ),
+                  "actions": [
+                      {
+                          "action": "update",
+                          "file_path": FILE_PATH,
+                          "content": updated,
+                      }
+                  ],
+              },
+          )
+          mr = api(
+              "POST",
+              "/merge_requests",
+              {
+                  "source_branch": branch,
+                  "target_branch": "main",
+                  "title": title,
+                  "description": description,
+                  "remove_source_branch": True,
+              },
+          )
+          iid = mr["iid"]
+          mr_url = mr.get("web_url") or f"merge request !{iid}"
+          print(f"opened merge request {mr_url}")
+
+          poll_interval = 10
+          no_pipeline_wait = 60
+          total_wait = 15 * 60
+          started = time.monotonic()
+          last_status = None
+          pipeline_url = ""
+          while True:
+              mr = api("GET", f"/merge_requests/{iid}")
+              if mr.get("state") in ("merged", "closed"):
+                  fail(
+                      f"merge request {mr_url} is already {mr.get('state')}"
+                  )
+              elapsed = time.monotonic() - started
+              head_pipeline = mr.get("head_pipeline")
+              if not head_pipeline:
+                  if elapsed >= no_pipeline_wait:
+                      print(
+                          "no head pipeline reported for the merge request "
+                          "after a short wait; merging"
+                      )
+                      break
+              else:
+                  status = head_pipeline.get("status", "unknown")
+                  pipeline_id = head_pipeline.get("id")
+                  pipeline_url = head_pipeline.get("web_url") or ""
+                  if not pipeline_url and pipeline_id is not None:
+                      project_base = mr_url.split("/-/merge_requests/", 1)[0]
+                      pipeline_url = f"{project_base}/-/pipelines/{pipeline_id}"
+                  if status != last_status:
+                      print(f"pipeline status: {status} ({pipeline_url})")
+                      last_status = status
+                  if status == "success":
+                      break
+                  if status in ("failed", "canceled", "cancelled", "skipped"):
+                      fail(
+                          f"pipeline {status} for merge request {mr_url}: "
+                          f"{pipeline_url}"
+                      )
+                  if elapsed >= total_wait:
+                      fail(
+                          f"timed out after {total_wait // 60} minutes waiting "
+                          f"for pipeline status {status} on merge request "
+                          f"{mr_url}: {pipeline_url}"
+                      )
+              time.sleep(poll_interval)
+
+          merged = api(
+              "PUT",
+              f"/merge_requests/{iid}/merge",
+              {
+                  "merge_when_pipeline_succeeds": False,
+                  "should_remove_source_branch": True,
+              },
+          )
+          state = merged.get("state")
+          if state and state != "merged":
+              fail(f"merge request {mr_url} was not merged (state: {state})")
+          print(f"merged merge request {mr_url}")
+          PY
+
       - name: Join the tailnet
         uses: tailscale/github-action@v4
         with:
